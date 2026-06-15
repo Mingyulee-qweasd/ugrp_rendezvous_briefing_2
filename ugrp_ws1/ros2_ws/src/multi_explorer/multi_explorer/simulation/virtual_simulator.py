@@ -1,0 +1,349 @@
+"""
+simulation/virtual_simulator.py
+
+[Phase 1 Oracle 가정]
+시뮬레이션 환경이므로 시뮬레이터가 publish 하는 /oracle_pose/<ns>(PoseStamped,
+frame_id=map) 는 ground-truth. allocation·평가 모두 이 GT pose 기반으로 동작.
+통신 단절 framing 은 shared_map 교환에만 적용.
+
+Gazebo 없이 가상 환경에서 멀티로봇 시뮬레이션.
+LiDAR, odom, TF, /clock 퍼블리시.
+
+Map: ROS map_server 호환 yaml + PGM 로 로드. yaml 의 `image`, `resolution`,
+`origin`, `occupied_thresh` 사용. grid size 와 world 좌표계는 PGM 에서 동적 결정.
+"""
+#!/usr/bin/env python3
+import os
+import math
+import yaml as _yaml
+import numpy as np
+import rclpy
+from rclpy.node import Node
+from nav_msgs.msg import Odometry, OccupancyGrid
+from sensor_msgs.msg import LaserScan
+from geometry_msgs.msg import TransformStamped, Twist, PoseStamped
+from tf2_ros import TransformBroadcaster
+from visualization_msgs.msg import Marker, MarkerArray
+from rosgraph_msgs.msg import Clock
+from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy
+from PIL import Image
+
+DEFAULT_MAP_YAML = '/ros2_ws/src/multi_explorer/maps/turtlebot3_house.yaml'
+
+ROBOT_SPEED = 0.26
+LIDAR_RANGE = 4.0
+LIDAR_RAYS = 360
+UPDATE_HZ = 20.0
+NUM_ROBOTS = 3
+ROBOT_NS = ['tb3_0', 'tb3_1', 'tb3_2']
+# PGM grid 중심이 world (0, 0) 이 되도록 e7_1.yaml origin 을 (-25,-25) 로 세팅함.
+# robot 시작은 그 중심 근처 free 영역 (PGM grid 500,500 = world 0,0). 셋 다 COMM_RANGE(3m) 안.
+ROBOT_STARTS = [(0.0, 0.0), (0.5, 0.0), (0.25, 0.4)]
+
+
+def _load_map(yaml_path):
+    """ROS map_server 호환 yaml + PGM 로드.
+
+    Returns:
+        wall_grid (H, W) uint8 — 1=wall, 0=free. row 0 = world Y 최소 (flipud 적용).
+        resolution (float)
+        origin_x, origin_y (float) — world 좌표계의 grid (0, 0) 위치.
+    """
+    with open(yaml_path) as f:
+        meta = _yaml.safe_load(f)
+    pgm_path = os.path.join(os.path.dirname(yaml_path), meta['image'])
+    im = Image.open(pgm_path)
+    arr = np.array(im, dtype=np.uint8)
+    # PIL row 0 = image top. ROS map_server 의 yaml origin 은 image 좌하단 world 좌표.
+    # numpy array 의 row 가 world Y 와 같은 방향이 되도록 flip Y.
+    arr = np.flipud(arr)
+    # ROS map_server convention (negate=0):
+    #   pixel < (1 - occ_thresh) * 255  → occupied (wall)
+    #   pixel > (1 - free_thresh) * 255 → free
+    #   그 사이                          → unknown
+    # sim 은 binary (wall vs free). unknown 셀은 sim 에서 wall 로 처리 → robot 통과 불가.
+    # 즉 "free 인 것만 free, 나머지(wall+unknown) 모두 wall".
+    free_thresh = float(meta.get('free_thresh', 0.196))
+    wall = (arr < (1.0 - free_thresh) * 255.0).astype(np.uint8)
+    origin = meta.get('origin', [0.0, 0.0, 0.0])
+    return wall, float(meta['resolution']), float(origin[0]), float(origin[1])
+
+
+class VirtualRobot:
+    def __init__(self, x, y, robot_id):
+        self.x = x
+        self.y = y
+        self.theta = 0.0
+        self.id = robot_id
+        self.vx = 0.0
+        self.vtheta = 0.0
+
+
+class VirtualSimulator(Node):
+    def __init__(self):
+        super().__init__('virtual_simulator')
+
+        self.declare_parameter('map_yaml', DEFAULT_MAP_YAML)
+        yaml_path = self.get_parameter('map_yaml').get_parameter_value().string_value
+        self.map_grid, self.resolution, self.origin_x, self.origin_y = _load_map(yaml_path)
+        self.grid_h, self.grid_w = self.map_grid.shape
+        self.get_logger().info(
+            f'Map 로드: {yaml_path}  shape={self.map_grid.shape}  '
+            f'res={self.resolution}  origin=({self.origin_x}, {self.origin_y})  '
+            f'world={self.grid_w * self.resolution:.1f}m x {self.grid_h * self.resolution:.1f}m')
+
+        self.robots = [VirtualRobot(x, y, i)
+                       for i, (x, y) in enumerate(ROBOT_STARTS[:NUM_ROBOTS])]
+        self.tf_broadcaster = TransformBroadcaster(self)
+        self._sim_time = 0.0
+
+        self.clock_pub = self.create_publisher(Clock, '/clock', 10)
+        self.scan_pubs = [self.create_publisher(LaserScan, f'/{ns}/scan', 10)
+                          for ns in ROBOT_NS[:NUM_ROBOTS]]
+        self.odom_pubs = [self.create_publisher(Odometry, f'/{ns}/odom', 10)
+                          for ns in ROBOT_NS[:NUM_ROBOTS]]
+        self.oracle_pubs = [self.create_publisher(PoseStamped, f'/oracle_pose/{ns}', 10)
+                            for ns in ROBOT_NS[:NUM_ROBOTS]]
+        self.marker_pub = self.create_publisher(MarkerArray, '/robot_markers', 10)
+
+        # Ground-truth world map publish (RViz 확인용, transient_local)
+        world_qos = QoSProfile(
+            depth=1,
+            durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
+            reliability=QoSReliabilityPolicy.RELIABLE)
+        self.world_map_pub = self.create_publisher(OccupancyGrid, '/world_map', world_qos)
+        self._publish_world_map()
+
+        # Oracle 누적 local map (per-robot, SLAM 대체). robot_agent 가 구독.
+        # -1=unknown, 0=free, 100=occupied. world map 과 동일 크기/origin/resolution.
+        self.oracle_map_pubs = [
+            self.create_publisher(OccupancyGrid, f'/oracle_local_map/{ns}', world_qos)
+            for ns in ROBOT_NS[:NUM_ROBOTS]]
+        self.oracle_maps = [
+            np.full((self.grid_h, self.grid_w), -1, dtype=np.int8)
+            for _ in range(NUM_ROBOTS)]
+        # 5Hz publish throttle (UPDATE_HZ=20Hz → 4 tick 마다)
+        self._oracle_map_tick = 0
+
+        self.cmd_subs = [
+            self.create_subscription(Twist, f'/{ns}/cmd_vel',
+                                     lambda msg, i=i: self._cmd_cb(msg, i), 10)
+            for i, ns in enumerate(ROBOT_NS[:NUM_ROBOTS])]
+
+        self.create_timer(1.0 / UPDATE_HZ, self.update)
+        self.get_logger().info(f'Virtual Simulator 시작 — {NUM_ROBOTS}대')
+
+    def _publish_world_map(self):
+        """PGM 의 ground-truth grid 를 OccupancyGrid 로 한 번 publish (RViz 확인용)."""
+        msg = OccupancyGrid()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = 'map'
+        msg.info.resolution = float(self.resolution)
+        msg.info.width = int(self.grid_w)
+        msg.info.height = int(self.grid_h)
+        msg.info.origin.position.x = float(self.origin_x)
+        msg.info.origin.position.y = float(self.origin_y)
+        msg.info.origin.orientation.w = 1.0
+        data = np.where(self.map_grid == 1, 100, 0).astype(np.int8).flatten().tolist()
+        msg.data = data
+        self.world_map_pub.publish(msg)
+        self.get_logger().info(f'/world_map publish — {self.grid_w}x{self.grid_h}')
+
+    def _cmd_cb(self, msg, robot_id):
+        self.robots[robot_id].vx = msg.linear.x
+        self.robots[robot_id].vtheta = msg.angular.z
+
+    def _w2g(self, wx, wy):
+        """World (wx, wy) → grid (row, col). yaml origin 기준."""
+        col = int((wx - self.origin_x) / self.resolution)
+        row = int((wy - self.origin_y) / self.resolution)
+        return (np.clip(row, 0, self.grid_h - 1),
+                np.clip(col, 0, self.grid_w - 1))
+
+    def update(self):
+        dt = 1.0 / UPDATE_HZ
+        self._sim_time += dt
+        clock_msg = Clock()
+        clock_msg.clock.sec = int(self._sim_time)
+        clock_msg.clock.nanosec = int((self._sim_time % 1.0) * 1e9)
+        self.clock_pub.publish(clock_msg)
+
+        self._oracle_map_tick = (self._oracle_map_tick + 1) % 4
+        do_oracle_map = (self._oracle_map_tick == 0)
+
+        for robot in self.robots:
+            robot.theta += robot.vtheta * dt
+            nx = robot.x + robot.vx * math.cos(robot.theta) * dt
+            ny = robot.y + robot.vx * math.sin(robot.theta) * dt
+            r, c = self._w2g(nx, ny)
+            if self.map_grid[r, c] == 0:
+                robot.x = nx
+                robot.y = ny
+            self._lidar(robot)
+            self._tf(robot)
+            self._odom(robot)
+            self._oracle(robot)
+            if do_oracle_map:
+                self._oracle_local_map(robot)
+        self._markers()
+
+    def _lidar(self, robot):
+        angle_min = -math.pi
+        angle_inc = 2 * math.pi / LIDAR_RAYS
+        angles = robot.theta + np.linspace(angle_min, math.pi, LIDAR_RAYS, endpoint=False)
+        step = max(self.resolution, 0.05)
+        distances = np.arange(0.1, LIDAR_RANGE, step)
+        cos_a = np.cos(angles)[:, None]
+        sin_a = np.sin(angles)[:, None]
+        rx = robot.x + distances[None, :] * cos_a
+        ry = robot.y + distances[None, :] * sin_a
+        cols = np.clip(((rx - self.origin_x) / self.resolution).astype(int),
+                       0, self.grid_w - 1)
+        rows = np.clip(((ry - self.origin_y) / self.resolution).astype(int),
+                       0, self.grid_h - 1)
+        hit_mask = self.map_grid[rows, cols] == 1
+        first_hit = np.argmax(hit_mask, axis=1)
+        any_hit = hit_mask.any(axis=1)
+        ranges = np.where(any_hit, distances[first_hit], LIDAR_RANGE).tolist()
+        scan = LaserScan()
+        scan.header.stamp = self._ros_time()
+        scan.header.frame_id = f'{ROBOT_NS[robot.id]}/base_scan'
+        scan.angle_min = angle_min
+        scan.angle_max = math.pi
+        scan.angle_increment = angle_inc
+        scan.range_min = 0.1
+        scan.range_max = LIDAR_RANGE
+        scan.ranges = ranges
+        self.scan_pubs[robot.id].publish(scan)
+
+    def _tf(self, robot):
+        ns = ROBOT_NS[robot.id]
+        now = self._ros_time()
+        transforms = []
+
+        t2 = TransformStamped()
+        t2.header.stamp = now
+        t2.header.frame_id = f'{ns}/odom'
+        t2.child_frame_id = f'{ns}/base_footprint'
+        t2.transform.translation.x = robot.x
+        t2.transform.translation.y = robot.y
+        t2.transform.rotation.z = math.sin(robot.theta / 2)
+        t2.transform.rotation.w = math.cos(robot.theta / 2)
+        transforms.append(t2)
+
+        t3 = TransformStamped()
+        t3.header.stamp = now
+        t3.header.frame_id = f'{ns}/base_footprint'
+        t3.child_frame_id = f'{ns}/base_scan'
+        t3.transform.rotation.w = 1.0
+        transforms.append(t3)
+
+        self.tf_broadcaster.sendTransform(transforms)
+
+    def _odom(self, robot):
+        ns = ROBOT_NS[robot.id]
+        msg = Odometry()
+        msg.header.stamp = self._ros_time()
+        msg.header.frame_id = f'{ns}/odom'
+        msg.child_frame_id = f'{ns}/base_footprint'
+        msg.pose.pose.position.x = robot.x
+        msg.pose.pose.position.y = robot.y
+        msg.pose.pose.orientation.z = math.sin(robot.theta / 2)
+        msg.pose.pose.orientation.w = math.cos(robot.theta / 2)
+        msg.twist.twist.linear.x = robot.vx
+        msg.twist.twist.angular.z = robot.vtheta
+        self.odom_pubs[robot.id].publish(msg)
+
+    def _oracle(self, robot):
+        msg = PoseStamped()
+        msg.header.stamp = self._ros_time()
+        msg.header.frame_id = 'map'
+        msg.pose.position.x = robot.x
+        msg.pose.position.y = robot.y
+        msg.pose.orientation.z = math.sin(robot.theta / 2)
+        msg.pose.orientation.w = math.cos(robot.theta / 2)
+        self.oracle_pubs[robot.id].publish(msg)
+
+    def _oracle_local_map(self, robot):
+        angles = robot.theta + np.linspace(-math.pi, math.pi, LIDAR_RAYS, endpoint=False)
+        step = max(self.resolution, 0.05)
+        distances = np.arange(0.1, LIDAR_RANGE, step)
+        cos_a = np.cos(angles)[:, None]
+        sin_a = np.sin(angles)[:, None]
+        rx = robot.x + distances[None, :] * cos_a
+        ry = robot.y + distances[None, :] * sin_a
+        cols = np.clip(((rx - self.origin_x) / self.resolution).astype(int),
+                       0, self.grid_w - 1)
+        rows = np.clip(((ry - self.origin_y) / self.resolution).astype(int),
+                       0, self.grid_h - 1)
+        hit_mask = self.map_grid[rows, cols] == 1
+        first_hit = np.argmax(hit_mask, axis=1)
+        any_hit = hit_mask.any(axis=1)
+
+        # Free path: hit 이전 모든 d. any_hit=False ray 는 0.1m~LIDAR_RANGE 전부 free.
+        d_idx = np.arange(distances.size)
+        free_mask = d_idx[None, :] < first_hit[:, None]
+        free_mask[~any_hit, :] = True
+
+        # Occupied: any_hit=True ray 의 first_hit 위치만
+        occ_rays = np.where(any_hit)[0]
+        occ_d = first_hit[occ_rays]
+
+        # 우선순위 unknown(-1) < free(0) < occupied(100):
+        # free 는 unknown 위에만 (occupied → free 전환 차단), occupied 는 무조건.
+        omap = self.oracle_maps[robot.id]
+        if free_mask.any():
+            f_rows = rows[free_mask]
+            f_cols = cols[free_mask]
+            unk = omap[f_rows, f_cols] == -1
+            omap[f_rows[unk], f_cols[unk]] = 0
+        if occ_rays.size > 0:
+            o_rows = rows[occ_rays, occ_d]
+            o_cols = cols[occ_rays, occ_d]
+            omap[o_rows, o_cols] = 100
+
+        msg = OccupancyGrid()
+        msg.header.stamp = self._ros_time()
+        msg.header.frame_id = 'map'
+        msg.info.resolution = float(self.resolution)
+        msg.info.width = int(self.grid_w)
+        msg.info.height = int(self.grid_h)
+        msg.info.origin.position.x = float(self.origin_x)
+        msg.info.origin.position.y = float(self.origin_y)
+        msg.info.origin.orientation.w = 1.0
+        msg.data = omap.flatten().tolist()
+        self.oracle_map_pubs[robot.id].publish(msg)
+
+    def _markers(self):
+        colors = [(1, 0, 0), (0, 0, 1), (0, 1, 0)]
+        arr = MarkerArray()
+        for robot in self.robots:
+            m = Marker()
+            m.header.frame_id = 'map'
+            m.header.stamp = self._ros_time()
+            m.ns = 'robots'; m.id = robot.id
+            m.type = Marker.CYLINDER
+            m.action = Marker.ADD
+            m.pose.position.x = robot.x
+            m.pose.position.y = robot.y
+            m.pose.position.z = 0.1
+            m.scale.x = m.scale.y = 0.3
+            m.scale.z = 0.2
+            c = colors[robot.id % len(colors)]
+            m.color.r = float(c[0]); m.color.g = float(c[1])
+            m.color.b = float(c[2]); m.color.a = 1.0
+            arr.markers.append(m)
+        self.marker_pub.publish(arr)
+
+    def _ros_time(self):
+        from builtin_interfaces.msg import Time
+        t = Time()
+        t.sec = int(self._sim_time)
+        t.nanosec = int((self._sim_time % 1.0) * 1e9)
+        return t
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    rclpy.spin(VirtualSimulator())
+    rclpy.shutdown()

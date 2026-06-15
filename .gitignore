@@ -1,0 +1,31 @@
+# === AI 에이전트 설정 파일 (repo 미포함) ===
+CLAUDE.md
+
+# === 외부 참고자료 (저작권 논문 PDF + 외부 레포) — 출처 URL 은 README.md 기록 ===
+/reference/
+/reference_code/
+
+# === Python ===
+__pycache__/
+*.pyc
+*.egg-info/
+
+# === OS / editor ===
+.DS_Store
+*.swp
+*~
+
+# === 루트 중복 맵 (정본: ugrp_ws1/ros2_ws/src/multi_explorer/maps/) ===
+/ugrp_ws1/6f.pgm
+/ugrp_ws1/6f.yaml
+/ugrp_ws1/e7_1.pgm
+/ugrp_ws1/e7.yaml
+
+# === stale backup (어느 launch 도 미사용) ===
+/ugrp_ws1/multi_explorer_backup/
+
+# === git bundle 백업 (실수로 repo 안에 생성될 경우 대비) ===
+*.bundle
+
+# 참고: ROS2 빌드 산출물(build/install/log/map_outputs/frames_*)은
+#       ugrp_ws1/.gitignore 가 이미 처리한다.
