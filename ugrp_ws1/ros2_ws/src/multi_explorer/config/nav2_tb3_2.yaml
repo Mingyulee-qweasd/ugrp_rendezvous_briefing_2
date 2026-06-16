@@ -74,7 +74,7 @@ tb3_2/local_costmap/local_costmap:
         enabled: true
         observation_sources: scan
         scan:
-          topic: tb3_2/scan
+          topic: /tb3_2/scan
           max_obstacle_height: 2.0
           clearing: true
           marking: true
@@ -86,7 +86,7 @@ tb3_2/local_costmap/local_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 3.0
-        inflation_radius: 0.55
+        inflation_radius: 0.15
       always_send_full_costmap: true
 
 tb3_2/global_costmap/global_costmap:
@@ -109,7 +109,7 @@ tb3_2/global_costmap/global_costmap:
         enabled: true
         observation_sources: scan
         scan:
-          topic: tb3_2/scan
+          topic: /tb3_2/scan
           max_obstacle_height: 2.0
           clearing: true
           marking: true
@@ -121,7 +121,7 @@ tb3_2/global_costmap/global_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 3.0
-        inflation_radius: 0.55
+        inflation_radius: 0.15
       always_send_full_costmap: true
 
 tb3_2/planner_server:

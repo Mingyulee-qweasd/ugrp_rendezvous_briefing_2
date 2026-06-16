@@ -15,7 +15,7 @@ import numpy as np
 import cv2
 
 SOBEL_THRESHOLD = 20
-OBSTACLE_INFLATE = 5    # 벽 근처 frontier 제거 (원래값 복원)
+OBSTACLE_INFLATE = 3    # 벽 근처 frontier 제거 (좁은문 frontier 살리려 5→3)
 MIN_CLUSTER_SIZE = 3    # 작은 노이즈는 거르되 유효 frontier는 유지
 
 

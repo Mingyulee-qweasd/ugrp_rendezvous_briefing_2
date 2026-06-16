@@ -3,7 +3,7 @@ launch/multi_explore_decentralized.launch.py
 
 Decentralized 탐색 시스템 launch:
 - virtual_simulator (시뮬레이터)
-- slam_toolbox × 3
+- map→odom static TF × 3 (slam_toolbox 대체, GT 정렬)
 - nav2 × 3
 - robot_agent_node × 3 (각 로봇 독립 탐색)
 - coordinator_node × 1 (랑데뷰 타이밍만)
@@ -21,6 +21,33 @@ import os
 PKG    = 'multi_explorer'
 NS     = ['tb3_0', 'tb3_1', 'tb3_2']
 CONFIG = os.path.join(get_package_share_directory(PKG), 'config')
+
+# TB3 burger URDF (xacro) — RViz RobotModel(메쉬 "스킨") 용. base_scan 은 virtual_simulator
+# 가 이미 base_footprint→base_scan TF 를 publish 하므로 제거(TF 충돌 방지). 바퀴
+# continuous→fixed 로 바꿔 joint_state_publisher 없이 렌더. 실패 시 None → RSP 생략.
+URDF_XACRO = '/opt/ros/humble/share/turtlebot3_description/urdf/turtlebot3_burger.urdf'
+
+
+def _robot_description(ns):
+    try:
+        import xacro
+        import xml.etree.ElementTree as ET
+        doc = xacro.process_file(URDF_XACRO, mappings={'namespace': f'{ns}/'})
+        root = ET.fromstring(doc.toxml())
+        for joint in list(root.findall('joint')):
+            child = joint.find('child')
+            if child is not None and child.get('link') == f'{ns}/base_scan':
+                root.remove(joint)
+        for link in list(root.findall('link')):
+            if link.get('name') == f'{ns}/base_scan':
+                root.remove(link)
+        for joint in root.findall('joint'):
+            if joint.get('type') == 'continuous':
+                joint.set('type', 'fixed')
+        return ET.tostring(root, encoding='unicode')
+    except Exception as exc:
+        print(f'[launch] {ns} robot_description 생성 실패 → RobotModel 생략: {exc}')
+        return None
 
 DWB_CRITICS = ['RotateToGoal', 'Oscillation', 'BaseObstacle',
                'GoalAlign', 'PathAlign', 'PathDist', 'GoalDist']
@@ -123,17 +150,30 @@ def generate_launch_description():
         name='virtual_simulator', output='screen',
         parameters=[{'use_sim_time': False}]))
 
-    # ── SLAM Toolbox × 3 ──
-    slam_pkg = get_package_share_directory('slam_toolbox')
+    # ── map→odom 정적 변환 × 3 (GT 정렬) ──
+    # virtual_simulator 가 odom→base_footprint 를 GT world 좌표로 publish 하므로
+    # map→odom 을 identity 로 고정하면 map frame = GT world = 에이전트 목표 좌표계.
+    # slam_toolbox 의 드리프트하는 map→odom 을 대체한다. slam /map 은 분산 모드에서
+    # 미사용(에이전트는 /oracle_local_map, Nav2 costmap 은 oracle static layer + scan).
     for ns in NS:
-        ld.add_action(TimerAction(period=2.0, actions=[
-            IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(
-                    os.path.join(slam_pkg, 'launch', 'online_async_launch.py')),
-                launch_arguments={
-                    'use_sim_time': 'true',
-                    'slam_params_file': os.path.join(CONFIG, f'slam_{ns}.yaml'),
-                }.items())]))
+        ld.add_action(Node(
+            package='tf2_ros', executable='static_transform_publisher',
+            name=f'map_odom_static_{ns}', output='screen',
+            arguments=['0', '0', '0', '0', '0', '0', 'map', f'{ns}/odom'],
+            parameters=[{'use_sim_time': True}]))
+
+    # ── robot_state_publisher × 3 (RViz RobotModel = TB3 메쉬 "스킨") ──
+    # virtual sim 은 2D라 원래 RSP 가 없다. namespace 치환한 URDF 로 메쉬 + 링크 TF
+    # (base_footprint→base_link→바퀴/캐스터/imu) 를 publish. base_scan 은 sim 소유 유지.
+    for ns in NS:
+        desc = _robot_description(ns)
+        if desc is None:
+            continue
+        ld.add_action(Node(
+            package='robot_state_publisher', executable='robot_state_publisher',
+            name='robot_state_publisher', namespace=ns, output='screen',
+            parameters=[{'robot_description': desc, 'use_sim_time': True}],
+            remappings=[('tf', '/tf'), ('tf_static', '/tf_static')]))
 
     # ── Nav2 × 3 ──
     for ns in NS:

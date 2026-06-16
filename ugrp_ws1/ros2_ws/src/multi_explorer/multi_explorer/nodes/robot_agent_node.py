@@ -55,6 +55,9 @@ SPIN_DURATION = 8.0  # cluster_center 도착 후 360° spin 지속 시간 (sec).
                      # angular.z=1.0 rad/s 면 8s ≈ 458° (한 바퀴 + 여유).
 SPIN_ANGULAR_Z = 1.0 # cluster_center 도착 후 spin 각속도 (rad/s).
 
+# RViz 시각화 — 로봇별 구분 색 (frontier·rendezvous 마커 공용). robot_id 로 인덱싱.
+ROBOT_COLORS = [(0.9, 0.1, 0.1), (0.1, 0.8, 0.2), (0.2, 0.4, 1.0)]  # tb3_0 빨강 / tb3_1 초록 / tb3_2 파랑
+
 # Spawn pose offset 은 sim/Gazebo 둘 다 single `map` world frame 을 쓰므로 불필요.
 # slam_toolbox 가 publish 하는 `/{ns}/map` 의 origin 은 이미 world 좌표.
 # 진단 결과: `tf2_echo map tb3_*/base_footprint` 가 sim 의 ROBOT_STARTS 와 일치.
@@ -184,6 +187,7 @@ class RobotAgentNode(Node):
         self.cluster_pub = self.create_publisher(String, f'/{self.ns}/cluster_info', 10)
         self.path_pub = self.create_publisher(Path, f'/visited_path/{self.ns}', 10)
         self.frontier_pub = self.create_publisher(MarkerArray, f'/{self.ns}/frontiers', 10)
+        self.rv_marker_pub = self.create_publisher(Marker, f'/{self.ns}/rendezvous_marker', 10)
         self.astar_pub = self.create_publisher(Path, f'/{self.ns}/astar_path', 10)
 
         # cluster_center 도착 후 360° spin 용 cmd_vel publisher.
@@ -576,6 +580,7 @@ class RobotAgentNode(Node):
     # ══════════════════════════════════════════════════════════
 
     def _tick(self):
+        self._publish_rv_marker()   # 랑데부 지점 마커 갱신 (rv_target/next_rv_point 없으면 DELETE)
         if self.state == 'INIT_SCAN':
             elapsed = (self.get_clock().now() - self.init_scan_start).nanoseconds / 1e9
             if elapsed > 8.0:
@@ -1010,11 +1015,33 @@ class RobotAgentNode(Node):
             m.pose.position.x = fx
             m.pose.position.y = fy
             m.scale.x = m.scale.y = m.scale.z = 0.15
-            m.color.r = 1.0
-            m.color.g = 0.5
+            m.color.r, m.color.g, m.color.b = ROBOT_COLORS[self.robot_id % len(ROBOT_COLORS)]
             m.color.a = 1.0
             arr.markers.append(m)
         self.frontier_pub.publish(arr)
+
+    def _publish_rv_marker(self):
+        # 랑데부 지점 시각화: 진행 중 rv_target 우선, 없으면 합의된 next_rv_point.
+        # 둘 다 없으면 DELETE 로 이전 마커 제거. 색은 로봇별(ROBOT_COLORS), 모양은 큰 실린더.
+        pt = self.rv_target if self.rv_target is not None else self.next_rv_point
+        m = Marker()
+        m.header.frame_id = 'map'
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.ns = 'rendezvous'
+        m.id = 0
+        if pt is None:
+            m.action = Marker.DELETE
+        else:
+            m.type = Marker.CYLINDER
+            m.action = Marker.ADD
+            m.pose.position.x = float(pt[0])
+            m.pose.position.y = float(pt[1])
+            m.pose.orientation.w = 1.0
+            m.scale.x = m.scale.y = 0.6
+            m.scale.z = 0.4
+            cr, cg, cb = ROBOT_COLORS[self.robot_id % len(ROBOT_COLORS)]
+            m.color.r, m.color.g, m.color.b, m.color.a = cr, cg, cb, 0.5
+        self.rv_marker_pub.publish(m)
 
     def _publish_astar_path(self, astar_world):
         msg = Path()
