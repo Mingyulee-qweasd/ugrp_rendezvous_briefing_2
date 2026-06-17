@@ -46,6 +46,7 @@ class VisualizerNode(Node):
         self.astar_paths = [[] for _ in range(NUM_ROBOTS)]
         self.robot_pos = [(0.0, 0.0)] * NUM_ROBOTS
         self.cluster_centers = None
+        self.tasks = []  # /task_markers (GT 4-상태) — 스냅샷 오버레이용 (관찰자 전용)
         self.rv_point = None        # 선정된 랑데뷰 지점 (cluster_info 의 next_rv, 변경 전까지 유지)
         self.centers_by_robot = {}  # robot_id→center, 최근 K-means center 보관(불참 유지). zone 오버레이용.
 
@@ -125,6 +126,10 @@ class VisualizerNode(Node):
         self.create_subscription(
             OccupancyGrid, '/world_map', self._world_map_cb, world_qos)
 
+        # GT task 마커(sim 발행) — PNG 스냅샷 오버레이용. 관찰자 전용(로봇 의사결정 무관).
+        self.create_subscription(
+            MarkerArray, '/task_markers', self._task_markers_cb, 10)
+
         # _save_snapshot 과 별도 timer — robot_merged_maps None 이어도 coverage 기록.
         self.create_timer(10.0, self._record_coverage)
 
@@ -190,6 +195,24 @@ class VisualizerNode(Node):
                 self._update_full_merge_view(participants)
         except Exception:
             pass
+
+    def _task_markers_cb(self, msg):
+        """sim 의 /task_markers (CUBE=상태색, TEXT=라벨) → 스냅샷 오버레이용 list."""
+        cubes, labels = {}, {}
+        for m in msg.markers:
+            if m.action != 0:   # ADD 만
+                continue
+            if m.ns == 'tasks':
+                cubes[m.id] = {'id': m.id,
+                               'x': m.pose.position.x, 'y': m.pose.position.y,
+                               'color': (m.color.r, m.color.g, m.color.b)}
+            elif m.ns == 'task_labels':
+                labels[m.id] = m.text
+        tasks = []
+        for tid, c in sorted(cubes.items()):
+            c['label'] = labels.get(tid, f'task{tid}')
+            tasks.append(c)
+        self.tasks = tasks
 
     def _update_full_merge_view(self, participants: list):
         """2대 이상 통신 범위 만남 시 호출. participants 안 robot 만 합성해
@@ -388,6 +411,7 @@ class VisualizerNode(Node):
             robot_frontiers=self.robot_frontiers,
             rv_point=self.rv_point,
             centers_by_robot=self.centers_by_robot,
+            tasks=self.tasks,
         )
         self.get_logger().info(f'저장: {filepath}')
 

@@ -55,6 +55,11 @@ SPIN_DURATION = 8.0  # cluster_center 도착 후 360° spin 지속 시간 (sec).
                      # angular.z=1.0 rad/s 면 8s ≈ 458° (한 바퀴 + 여유).
 SPIN_ANGULAR_Z = 1.0 # cluster_center 도착 후 spin 각속도 (rad/s).
 
+# Task allocation
+TASK_ARRIVE_DIST = 1.0    # task 도착 판정 거리 (m) — 랑데부 도착 기준과 동일
+TASK_NAV_TIMEOUT = 60.0   # EXECUTE_TASK 의 nav goal 무응답 시 cancel→재발사 (sim sec)
+TASK_EXEC_BUDGET = 150.0  # EXECUTE_TASK 총 예산 초과 시 task 포기 → EXPLORE (sim sec)
+
 # RViz 시각화 — 로봇별 구분 색 (frontier·rendezvous 마커 공용). robot_id 로 인덱싱.
 ROBOT_COLORS = [(0.9, 0.1, 0.1), (0.1, 0.8, 0.2), (0.2, 0.4, 1.0)]  # tb3_0 빨강 / tb3_1 초록 / tb3_2 파랑
 
@@ -143,6 +148,15 @@ class RobotAgentNode(Node):
         # 맵 교환 관련
         self.in_comm_robots = set()
 
+        # ── Task allocation (랑데부에서 /task_allocation 수신) ──
+        self.my_task_id = None
+        self.task_position = None
+        self.task_duration = 0.0
+        self.perform_end_time = None     # PERFORM_TASK 종료 sim time
+        self.alloc_seq_seen = -1         # 중복 할당 메시지 무시용
+        self._rv_event_seq = 0           # leader 의 /rendezvous_status seq
+        self.task_exec_start = None      # EXECUTE_TASK 시작 시각 (예산 측정)
+
         # TF
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -167,6 +181,10 @@ class RobotAgentNode(Node):
             Bool, '/rendezvous_command', self._rv_command_cb, 10)
         self.kmeans_sub = self.create_subscription(
             String, '/kmeans_assignment', self._kmeans_assignment_cb, 10)
+        # 할당 결과 수신 (task_manager → 위치·duration 포함). GT(/world_tasks·
+        # /task_markers)는 구독하지 않음 — 미발견 task 를 로봇이 알면 안 됨.
+        self.task_alloc_sub = self.create_subscription(
+            String, '/task_allocation', self._task_allocation_cb, 10)
 
         # GT oracle pose 구독 — 모든 로봇 (자기 포함). frame_id='map'.
         # 통신 단절 framing 적용 대상 아님 (shared_map 만 적용).
@@ -195,6 +213,9 @@ class RobotAgentNode(Node):
         self.frontier_pub = self.create_publisher(MarkerArray, f'/{self.ns}/frontiers', 10)
         self.rv_marker_pub = self.create_publisher(Marker, f'/{self.ns}/rendezvous_marker', 10)
         self.astar_pub = self.create_publisher(Path, f'/{self.ns}/astar_path', 10)
+        # task 완료 보고 / 랑데부 완료 신호(leader 만 실제 발행)
+        self.task_status_pub = self.create_publisher(String, '/task_status', 10)
+        self.rv_status_pub = self.create_publisher(String, '/rendezvous_status', 10)
 
         # cluster_center 도착 후 360° spin 용 cmd_vel publisher.
         # Nav2 가 cmd_vel 을 publish 하는 동안 동시 publish 하면 충돌하므로,
@@ -335,6 +356,38 @@ class RobotAgentNode(Node):
         q = msg.pose.orientation
         yaw = 2.0 * math.atan2(q.z, q.w)
         self.oracle_poses[idx] = (msg.pose.position.x, msg.pose.position.y, yaw)
+
+    def _task_allocation_cb(self, msg: String):
+        """task_manager 의 합동 할당 결과 수신. 내가 task 를 받으면 EXECUTE_TASK 진입."""
+        try:
+            data = json.loads(msg.data)
+        except Exception:
+            return
+        seq = data.get('seq', 0)
+        if seq <= self.alloc_seq_seen:
+            return
+        self.alloc_seq_seen = seq
+        # 이미 task 수행 중이면 어떤 재할당도 무시 — 내 task/완료보고 보존.
+        # (재할당이 잦은 환경에서 수행 중 robot 이 새 ALLOC 의 assignment 에서
+        #  빠지면(None) 아래 else 가 my_task_id 를 지워 완료보고가 task_id=None 으로
+        #  깨지고 sim 이 완료를 기록 못 하는 것을 막는다.)
+        if self.state in ('EXECUTE_TASK', 'PERFORM_TASK'):
+            return
+        a = data.get('assignment', {}).get(str(self.robot_id))
+        if isinstance(a, dict) and 'task_id' in a:
+            self.my_task_id = a['task_id']
+            self.task_position = (float(a['position'][0]), float(a['position'][1]))
+            self.task_duration = float(a.get('duration', 10.0))
+            self._cancel_goal()
+            self.state = 'EXECUTE_TASK'
+            self.task_exec_start = self.get_clock().now()
+            self._navigate_to(self.task_position, reason='task')
+            self.get_logger().info(
+                f'[{self.ns}] [TASK_ASSIGN] seq={seq} task {self.my_task_id} → EXECUTE_TASK '
+                f'target=({self.task_position[0]:.2f},{self.task_position[1]:.2f})')
+        else:
+            # 'EXPLORE' 또는 None → task 없음 (기존 탐사 유지)
+            self.my_task_id = None
 
     # ══════════════════════════════════════════════════════════
     # 자체 맵 합성 (map_merger.py)
@@ -606,6 +659,18 @@ class RobotAgentNode(Node):
         self.get_logger().info(
             f'[{self.ns}] K-means 실행 + 할당 전파 (참여: {valid_pids}, 내 영역: {len(self.zone_cells)}셀)')
 
+        # task 할당 트리거 — 로봇들이 통신범위에 모여 맵 교환한 "만남" 시점.
+        # (baseline 의 전체 랑데부 'all_met' 완료는 잘 안 떠서 여기서 트리거한다.)
+        self._rv_event_seq += 1
+        rs = String()
+        rs.data = json.dumps({'event': 'complete', 'seq': self._rv_event_seq,
+                              'leader': int(self.robot_id),
+                              'participants': [int(p) for p in valid_pids],
+                              'sim_time': self.get_clock().now().nanoseconds / 1e9})
+        self.rv_status_pub.publish(rs)
+        self.get_logger().info(
+            f'[{self.ns}] [RV] task 할당 트리거 발행 (참여 {valid_pids})')
+
     # ══════════════════════════════════════════════════════════
     # FSM
     # ══════════════════════════════════════════════════════════
@@ -663,6 +728,66 @@ class RobotAgentNode(Node):
                 now_sec = self.get_clock().now().nanoseconds / 1e9
                 if now_sec >= self.next_rv_trigger_sec:
                     self._enter_rendezvous()
+
+        elif self.state == 'EXECUTE_TASK':
+            # 할당받은 task 위치로 이동 (Nav2 reason='task'). 도착하면 PERFORM.
+            self._update_my_pose()
+            if self.task_position is None:
+                self.my_task_id = None
+                self.state = 'EXPLORE'
+                return
+            dist = math.hypot(self.my_x - self.task_position[0],
+                              self.my_y - self.task_position[1])
+            if dist < TASK_ARRIVE_DIST:
+                self._cancel_goal()
+                self.state = 'PERFORM_TASK'
+                self.perform_end_time = (self.get_clock().now()
+                                         + rclpy.duration.Duration(seconds=self.task_duration))
+                self.get_logger().info(
+                    f'[{self.ns}] [TASK_ARRIVE] task {self.my_task_id} 도착 → '
+                    f'PERFORM {self.task_duration:.1f}s')
+                return
+            # 총 예산 초과 → task 포기, 탐사 복귀 (데드락 방지)
+            if self.task_exec_start is not None:
+                budget_el = (self.get_clock().now() - self.task_exec_start).nanoseconds / 1e9
+                if budget_el > TASK_EXEC_BUDGET:
+                    self.get_logger().warn(
+                        f'[{self.ns}] [TASK_GIVEUP] task {self.my_task_id} 예산 초과 → EXPLORE')
+                    rs = String()
+                    rs.data = json.dumps({'task_id': self.my_task_id,
+                                          'robot_id': int(self.robot_id),
+                                          'status': 'released',
+                                          'sim_time': self.get_clock().now().nanoseconds / 1e9})
+                    self.task_status_pub.publish(rs)
+                    self._cancel_goal()
+                    self.my_task_id = None
+                    self.task_position = None
+                    self.state = 'EXPLORE'
+                    return
+            # goal 끝났는데 미도착 → 재발사 / nav timeout 이면 cancel(다음 tick 재발사)
+            if not self.navigating:
+                self._navigate_to(self.task_position, reason='task')
+            elif self.nav_start_time is not None:
+                nav_el = (self.get_clock().now() - self.nav_start_time).nanoseconds / 1e9
+                if nav_el > TASK_NAV_TIMEOUT:
+                    self._cancel_goal()
+
+        elif self.state == 'PERFORM_TASK':
+            # 그 자리에서 duration 만큼 수행 (정지). 완료 시 보고 후 EXPLORE.
+            if (self.perform_end_time is not None
+                    and self.get_clock().now() >= self.perform_end_time):
+                rs = String()
+                rs.data = json.dumps({
+                    'task_id': self.my_task_id, 'robot_id': int(self.robot_id),
+                    'status': 'done',
+                    'sim_time': self.get_clock().now().nanoseconds / 1e9})
+                self.task_status_pub.publish(rs)
+                self.get_logger().info(
+                    f'[{self.ns}] [TASK_DONE] task {self.my_task_id} 완료 → EXPLORE')
+                self.my_task_id = None
+                self.task_position = None
+                self.perform_end_time = None
+                self.state = 'EXPLORE'
 
         # 이동량 기반 stuck 복구 — EXPLORE·RENDEZVOUS 공통. navigate 중인데 STUCK_DIST 미만
         # 이동이 STUCK_TIME 지속되면 stuck 으로 보고 개입(Nav2 의 무한 wait/recovery 대비).

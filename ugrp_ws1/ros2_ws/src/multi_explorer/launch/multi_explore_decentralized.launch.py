@@ -49,48 +49,9 @@ def _robot_description(ns):
         print(f'[launch] {ns} robot_description 생성 실패 → RobotModel 생략: {exc}')
         return None
 
-DWB_CRITICS = ['RotateToGoal', 'Oscillation', 'BaseObstacle',
-               'GoalAlign', 'PathAlign', 'PathDist', 'GoalDist']
-
-def dwb_params(ns):
-    return {
-        'FollowPath.plugin': 'dwb_core::DWBLocalPlanner',
-        'FollowPath.critics': DWB_CRITICS,
-        'FollowPath.min_vel_x': 0.0,
-        'FollowPath.max_vel_x': 0.26,
-        'FollowPath.max_vel_y': 0.0,
-        'FollowPath.max_vel_theta': 1.0,
-        'FollowPath.min_speed_xy': 0.0,
-        'FollowPath.max_speed_xy': 0.26,
-        'FollowPath.min_speed_theta': 0.0,
-        'FollowPath.acc_lim_x': 2.5,
-        'FollowPath.acc_lim_y': 0.0,
-        'FollowPath.acc_lim_theta': 3.2,
-        'FollowPath.decel_lim_x': -2.5,
-        'FollowPath.decel_lim_y': 0.0,
-        'FollowPath.decel_lim_theta': -3.2,
-        'FollowPath.vx_samples': 20,
-        'FollowPath.vy_samples': 5,
-        'FollowPath.vtheta_samples': 20,
-        'FollowPath.sim_time': 1.7,
-        'FollowPath.linear_granularity': 0.05,
-        'FollowPath.angular_granularity': 0.025,
-        'FollowPath.transform_tolerance': 0.2,
-        'FollowPath.xy_goal_tolerance': 0.25,
-        'FollowPath.trans_stopped_velocity': 0.25,
-        'FollowPath.short_circuit_trajectory_evaluation': True,
-        'FollowPath.stateful': True,
-        'FollowPath.BaseObstacle.scale': 0.02,
-        'FollowPath.PathAlign.scale': 32.0,
-        'FollowPath.PathAlign.forward_point_distance': 0.1,
-        'FollowPath.GoalAlign.scale': 24.0,
-        'FollowPath.GoalAlign.forward_point_distance': 0.1,
-        'FollowPath.PathDist.scale': 32.0,
-        'FollowPath.GoalDist.scale': 24.0,
-        'FollowPath.RotateToGoal.scale': 32.0,
-        'FollowPath.RotateToGoal.slowing_factor': 5.0,
-        'FollowPath.RotateToGoal.lookahead_time': -1.0,
-    }
+# 컨트롤러(FollowPath) 파라미터는 config/nav2_tb3_*.yaml 한 곳에서 관리한다 (현재 MPPI).
+# 예전엔 dwb_params(ns) 로 yaml 을 런타임 덮어썼으나, 단일 소스로 정리하며 제거함.
+# (controller 노드는 이제 parameters=[yaml] 만 받는다.)
 
 def nav2_nodes(ns):
     yaml = os.path.join(CONFIG, f'nav2_{ns}.yaml')
@@ -101,7 +62,7 @@ def nav2_nodes(ns):
         executable='controller_server',
         name='controller_server',
         namespace=ns, output='screen',
-        parameters=[yaml, dwb_params(ns)],
+        parameters=[yaml],
         remappings=[('tf', '/tf'), ('tf_static', '/tf_static'),
                     ('cmd_vel', f'/{ns}/cmd_vel')]))
 
@@ -143,12 +104,19 @@ def generate_launch_description():
     # ── CLI 인자 (Phase 1 실험 자동화) ──
     ld.add_action(DeclareLaunchArgument('kmeans_seed', default_value='42'))
     ld.add_action(DeclareLaunchArgument('run_id', default_value=''))
+    ld.add_action(DeclareLaunchArgument(
+        'scenario_config',
+        default_value=os.path.join(CONFIG, 'scenario_tasks.yaml'),
+        description='task allocation 시나리오 파라미터 yaml'))
 
     # ── 시뮬레이터 ──
     ld.add_action(Node(
         package=PKG, executable='virtual_simulator',
         name='virtual_simulator', output='screen',
-        parameters=[{'use_sim_time': False}]))
+        parameters=[{
+            'use_sim_time': False,
+            'scenario_config': LaunchConfiguration('scenario_config'),
+        }]))
 
     # ── map→odom 정적 변환 × 3 (GT 정렬) ──
     # virtual_simulator 가 odom→base_footprint 를 GT world 좌표로 publish 하므로
@@ -199,6 +167,16 @@ def generate_launch_description():
         package=PKG, executable='coordinator_node',
         name='coordinator_node', output='screen',
         parameters=[{'use_sim_time': True}])]))
+
+    # task_manager (중앙 합동 task 할당기 — 랑데부 완료 시 1회 호출)
+    ld.add_action(TimerAction(period=6.0, actions=[Node(
+        package=PKG, executable='task_manager_node',
+        name='task_manager_node', output='screen',
+        parameters=[{
+            'use_sim_time': True,
+            'num_robots': 3,
+            'scenario_config': LaunchConfiguration('scenario_config'),
+        }])]))
 
     # visualizer (PC 모니터링)
     ld.add_action(TimerAction(period=6.0, actions=[Node(

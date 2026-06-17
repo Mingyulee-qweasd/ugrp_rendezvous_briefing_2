@@ -36,49 +36,8 @@ SPAWN_POSES = [
     (0.0, 1.5),      # tb3_2
 ]
 
-DWB_CRITICS = ['RotateToGoal', 'Oscillation', 'BaseObstacle',
-               'GoalAlign', 'PathAlign', 'PathDist', 'GoalDist']
-
-
-def dwb_params(ns):
-    return {
-        'FollowPath.plugin': 'dwb_core::DWBLocalPlanner',
-        'FollowPath.critics': DWB_CRITICS,
-        'FollowPath.min_vel_x': 0.0,
-        'FollowPath.max_vel_x': 0.26,
-        'FollowPath.max_vel_y': 0.0,
-        'FollowPath.max_vel_theta': 1.0,
-        'FollowPath.min_speed_xy': 0.0,
-        'FollowPath.max_speed_xy': 0.26,
-        'FollowPath.min_speed_theta': 0.0,
-        'FollowPath.acc_lim_x': 2.5,
-        'FollowPath.acc_lim_y': 0.0,
-        'FollowPath.acc_lim_theta': 3.2,
-        'FollowPath.decel_lim_x': -2.5,
-        'FollowPath.decel_lim_y': 0.0,
-        'FollowPath.decel_lim_theta': -3.2,
-        'FollowPath.vx_samples': 20,
-        'FollowPath.vy_samples': 5,
-        'FollowPath.vtheta_samples': 20,
-        'FollowPath.sim_time': 1.7,
-        'FollowPath.linear_granularity': 0.05,
-        'FollowPath.angular_granularity': 0.025,
-        'FollowPath.transform_tolerance': 0.2,
-        'FollowPath.xy_goal_tolerance': 0.25,
-        'FollowPath.trans_stopped_velocity': 0.25,
-        'FollowPath.short_circuit_trajectory_evaluation': True,
-        'FollowPath.stateful': True,
-        'FollowPath.BaseObstacle.scale': 0.02,
-        'FollowPath.PathAlign.scale': 32.0,
-        'FollowPath.PathAlign.forward_point_distance': 0.1,
-        'FollowPath.GoalAlign.scale': 24.0,
-        'FollowPath.GoalAlign.forward_point_distance': 0.1,
-        'FollowPath.PathDist.scale': 32.0,
-        'FollowPath.GoalDist.scale': 24.0,
-        'FollowPath.RotateToGoal.scale': 32.0,
-        'FollowPath.RotateToGoal.slowing_factor': 5.0,
-        'FollowPath.RotateToGoal.lookahead_time': -1.0,
-    }
+# 컨트롤러(FollowPath) 파라미터는 config/nav2_tb3_*.yaml 한 곳에서 관리한다 (현재 MPPI).
+# 예전엔 dwb_params(ns) 로 yaml 을 런타임 덮어썼으나, 단일 소스로 정리하며 제거함.
 
 
 def nav2_nodes(ns):
@@ -91,7 +50,7 @@ def nav2_nodes(ns):
         executable='controller_server',
         name='controller_server',
         namespace=ns, output='screen',
-        parameters=[yaml, dwb_params(ns)],
+        parameters=[yaml],
         remappings=[('tf', '/tf'), ('tf_static', '/tf_static'),
                     ('cmd_vel', f'/{ns}/cmd_vel')]))
 

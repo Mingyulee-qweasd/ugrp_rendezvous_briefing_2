@@ -27,8 +27,12 @@ from visualization_msgs.msg import Marker, MarkerArray
 from rosgraph_msgs.msg import Clock
 from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy
 from PIL import Image
+import json
+from std_msgs.msg import String
+from multi_explorer.simulation.scenario_loader import ScenarioLoader
 
 DEFAULT_MAP_YAML = '/ros2_ws/src/multi_explorer/maps/turtlebot3_house.yaml'
+DEFAULT_SCENARIO_CONFIG = '/ros2_ws/src/multi_explorer/config/scenario_tasks.yaml'
 
 ROBOT_SPEED = 0.26
 LIDAR_RANGE = 4.0
@@ -130,8 +134,31 @@ class VirtualSimulator(Node):
                                      lambda msg, i=i: self._cmd_cb(msg, i), 10)
             for i, ns in enumerate(ROBOT_NS[:NUM_ROBOTS])]
 
+        # ── Task allocation 시나리오 (omniscient GT) ──────────────────
+        self.declare_parameter('scenario_config', DEFAULT_SCENARIO_CONFIG)
+        scen_path = self.get_parameter('scenario_config').get_parameter_value().string_value
+        self._scenario = ScenarioLoader(scen_path).load()
+        self.world_tasks = self._scenario['tasks']            # 전체 속성 (GT)
+        self.detect_range = float(self._scenario['detection']['range'])
+        self.deadline_mode = self._scenario['deadline']['mode']
+        self.task_discovered = {}    # task_id -> 팀 최초 발견 sim-time
+        self.task_done = {}          # task_id -> 완료 sim-time
+        self._robot_detected = [set() for _ in range(NUM_ROBOTS)]  # 로봇별 발행済
+        self._task_marker_tick = 0
+        # GT(시각화·평가 전용). 로봇은 /world_tasks·/task_markers 미구독.
+        self.world_tasks_pub = self.create_publisher(String, '/world_tasks', world_qos)
+        self.detected_task_pubs = [
+            self.create_publisher(String, f'/{ns}/detected_tasks', 10)
+            for ns in ROBOT_NS[:NUM_ROBOTS]]
+        self.task_marker_pub = self.create_publisher(MarkerArray, '/task_markers', world_qos)
+        self.create_subscription(String, '/task_status', self._task_status_cb, 10)
+        self._validate_task_positions()
+        self._publish_world_tasks()
+
         self.create_timer(1.0 / UPDATE_HZ, self.update)
-        self.get_logger().info(f'Virtual Simulator 시작 — {NUM_ROBOTS}대')
+        self.get_logger().info(
+            f'Virtual Simulator 시작 — {NUM_ROBOTS}대, task {len(self.world_tasks)}개 '
+            f'(deadline mode={self.deadline_mode}, detect={self.detect_range}m)')
 
     def _publish_world_map(self):
         """PGM 의 ground-truth grid 를 OccupancyGrid 로 한 번 publish (RViz 확인용)."""
@@ -183,9 +210,13 @@ class VirtualSimulator(Node):
             self._tf(robot)
             self._odom(robot)
             self._oracle(robot)
+            self._detect_tasks(robot)
             if do_oracle_map:
                 self._oracle_local_map(robot)
         self._markers()
+        self._task_marker_tick = (self._task_marker_tick + 1) % 10  # ~2Hz
+        if self._task_marker_tick == 0:
+            self._publish_task_markers()
 
     def _lidar(self, robot):
         angle_min = -math.pi
@@ -334,6 +365,121 @@ class VirtualSimulator(Node):
             m.color.b = float(c[2]); m.color.a = 1.0
             arr.markers.append(m)
         self.marker_pub.publish(arr)
+
+    # ── Task allocation: GT 주입·발견·4-상태 시각화 (로봇 의사결정엔 미사용) ──
+    def _publish_world_tasks(self):
+        """전체 task GT 를 /world_tasks 로 발행 (시각화·평가 전용, latched)."""
+        m = String()
+        m.data = json.dumps({'tasks': self.world_tasks})
+        self.world_tasks_pub.publish(m)
+        self.get_logger().info(
+            f'/world_tasks publish — {len(self.world_tasks)}개 (GT, 시각화·평가 전용)')
+
+    def _validate_task_positions(self):
+        """task 위치가 sim free 셀인지 확인 후 경고 (config 직접 편집 보호용)."""
+        for t in self.world_tasks:
+            wx, wy = t['position']
+            r, c = self._w2g(wx, wy)
+            if self.map_grid[r, c] != 0:
+                self.get_logger().warn(
+                    f"[TASK_CFG] task {t['id']} 위치 ({wx:.2f},{wy:.2f}) 가 free 가 아님 "
+                    f"(grid r={r},c={c}) — 로봇이 도달 못 할 수 있음. config 수정 권장.")
+
+    def _detect_tasks(self, robot):
+        """로봇이 반경 내 task 를 발견하면 그 로봇의 /detected_tasks 로 1회 발행."""
+        for t in self.world_tasks:
+            tid = t['id']
+            if tid in self.task_done or tid in self._robot_detected[robot.id]:
+                continue
+            tx, ty = t['position']
+            if math.hypot(robot.x - tx, robot.y - ty) <= self.detect_range:
+                if tid not in self.task_discovered:
+                    self.task_discovered[tid] = self._sim_time
+                self._robot_detected[robot.id].add(tid)
+                payload = dict(t)
+                payload['robot_id'] = robot.id
+                payload['discovery_time'] = self.task_discovered[tid]
+                payload['sim_time'] = self._sim_time
+                m = String()
+                m.data = json.dumps(payload)
+                self.detected_task_pubs[robot.id].publish(m)
+                self.get_logger().info(
+                    f"[SIM] tb3_{robot.id} 가 task {tid}({t['label']}) 발견 "
+                    f"@ t={self._sim_time:.1f}")
+
+    def _task_status_cb(self, msg):
+        try:
+            d = json.loads(msg.data)
+        except Exception:
+            return
+        if d.get('status') == 'done':
+            tid = d.get('task_id')
+            if tid is not None and tid not in self.task_done:
+                self.task_done[tid] = self._sim_time
+                self.get_logger().info(
+                    f"[SIM] task {tid} 완료 (tb3_{d.get('robot_id')}) @ t={self._sim_time:.1f}")
+
+    def _task_state(self, t):
+        """GT 4-상태: done | failed | discovered | undiscovered (우선순위순)."""
+        tid = t['id']
+        if tid in self.task_done:
+            return 'done'
+        if self.deadline_mode == 'from_discovery':
+            if tid not in self.task_discovered:
+                return 'undiscovered'      # 발견 전엔 마감 시계 안 돎
+            tau = self.task_discovered[tid] + t['deadline_from_discovery']
+        else:  # mission_start
+            tau = t['deadline_mission_start']
+        if self._sim_time > tau:
+            return 'failed'
+        return 'discovered' if tid in self.task_discovered else 'undiscovered'
+
+    _STATE_COLOR = {
+        'undiscovered': (0.5, 0.5, 0.5, 0.4),   # 회색(반투명)
+        'discovered':   (1.0, 1.0, 0.0, 1.0),   # 노랑
+        'done':         (0.0, 1.0, 0.0, 1.0),   # 초록
+        'failed':       (1.0, 0.0, 0.0, 1.0),   # 빨강
+    }
+
+    def _publish_task_markers(self):
+        """전 task 를 GT 4-상태 색으로 RViz 표시 (map 프레임 → 모든 맵 패널 상시)."""
+        arr = MarkerArray()
+        for t in self.world_tasks:
+            st = self._task_state(t)
+            cr, cg, cb, ca = self._STATE_COLOR[st]
+            wx, wy = t['position']
+            m = Marker()
+            m.header.frame_id = 'map'
+            m.header.stamp = self._ros_time()
+            m.ns = 'tasks'
+            m.id = int(t['id'])
+            m.type = Marker.CUBE
+            m.action = Marker.ADD
+            m.pose.position.x = float(wx)
+            m.pose.position.y = float(wy)
+            m.pose.position.z = 0.15
+            m.pose.orientation.w = 1.0
+            m.scale.x = m.scale.y = 0.4
+            m.scale.z = 0.3
+            m.color.r = cr; m.color.g = cg; m.color.b = cb; m.color.a = ca
+            arr.markers.append(m)
+            txt = Marker()
+            txt.header.frame_id = 'map'
+            txt.header.stamp = self._ros_time()
+            txt.ns = 'task_labels'
+            txt.id = int(t['id'])
+            txt.type = Marker.TEXT_VIEW_FACING
+            txt.action = Marker.ADD
+            txt.pose.position.x = float(wx)
+            txt.pose.position.y = float(wy)
+            txt.pose.position.z = 0.55
+            txt.pose.orientation.w = 1.0
+            txt.scale.z = 0.3
+            txt.color.r = txt.color.g = txt.color.b = 1.0
+            txt.color.a = 0.9
+            txt.text = f"{t['label']}:{st}"
+            arr.markers.append(txt)
+        self.task_marker_pub.publish(arr)
 
     def _ros_time(self):
         from builtin_interfaces.msg import Time

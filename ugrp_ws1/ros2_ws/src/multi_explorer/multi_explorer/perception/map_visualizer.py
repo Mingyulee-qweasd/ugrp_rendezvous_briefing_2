@@ -303,7 +303,8 @@ class MapRenderer:
                              cluster_centers: list = None,
                              robot_frontiers: list = None,
                              rv_point: tuple = None,
-                             centers_by_robot: dict = None):
+                             centers_by_robot: dict = None,
+                             tasks: list = None):
         """
         Decentralized 4패널:
         - 좌상/우상/좌하: 각 로봇의 merged_map + frontier + 경로 + A*
@@ -434,6 +435,20 @@ class MapRenderer:
         else:
             ax.text(0.5, 0.5, 'No monitoring map', ha='center', va='center',
                     transform=ax.transAxes, fontsize=14, color='gray')
+
+        # ── task 4-상태 오버레이 (GT 관찰자 — monitoring 패널) ──
+        # color/label 은 sim 의 /task_markers 에서 그대로 받음
+        # (회색=발견전 / 노랑=발견 / 초록=완료 / 빨강=마감초과 실패).
+        if tasks:
+            for t in tasks:
+                col = t.get('color', (1.0, 1.0, 0.0))
+                ax.scatter([t['x']], [t['y']], c=[col], s=420, zorder=9,
+                           marker='s', edgecolors='black', linewidths=2.0)
+                ax.annotate(t.get('label', ''), (t['x'], t['y']),
+                            textcoords='offset points', xytext=(8, 8),
+                            fontsize=10, fontweight='bold', color='black',
+                            bbox=dict(boxstyle='round,pad=0.15', fc='white',
+                                      ec='black', alpha=0.7))
 
         ax.set_title('Monitoring Map (PC only — robots do not see this)',
                      fontsize=11, fontweight='bold', color='gray')
