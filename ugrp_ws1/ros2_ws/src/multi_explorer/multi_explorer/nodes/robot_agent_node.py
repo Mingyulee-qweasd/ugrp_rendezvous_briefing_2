@@ -42,15 +42,15 @@ from multi_explorer.planning.astar_planner import astar
 from multi_explorer.planning.path_utils import grid_path_to_world
 
 COMM_RANGE = 3.0
-MERGE_COOLDOWN = 15.0
 PLAN_PERIOD = 3.0
 BLACKLIST_TTL = 30.0
-RENDEZVOUS_TIMEOUT = 30.0
-RV_MAX_RETRY = 3     # RENDEZVOUS 타임아웃 시 새 rv point 로 재시도 최대 횟수.
-                     # 초과 시 EXPLORE 복귀 — 무한 재시도 방지.
+BLACKLIST_RADIUS = 0.6     # 막힌 목표 주변 이 반경(m) 내 frontier 일시 제외 (TTL 만료 후 재시도).
+RENDEZVOUS_PERIOD = 120.0  # EXPLORE 탐사 지속 시간(초). 경과 시 각 robot 이 자율적으로 RENDEZVOUS 진입.
+TRAVEL_WINDOW = 120.0      # RENDEZVOUS 이동+대기 최대 시간(초). 초과 시 도착한 로봇끼리 정리 후 복귀.
 MERGE_PERIOD = 2.0
-NAV_TIMEOUT = 15.0   # EXPLORE 의 navigate 가 이 시간(sim sec) 안에 끝나지 않으면
-                     # cancel + blacklist. Nav2 BT 의 wait 무한 fallback 방지.
+STUCK_DIST = 0.3     # 이동량 기반 stuck 판정 — 이 거리(m) 미만 이동이
+STUCK_TIME = 15.0    # 이 시간(sim sec) 지속되면 stuck (DWB progress_checker 10s 보다 길게 → DWB 자체 복구 먼저).
+ROBOT_INFLATE_CELLS = 2  # A* 도달성 판정용 장애물 팽창(셀) ≈ 로봇 반경. 로봇 폭보다 좁은 틈 배제.
 SPIN_DURATION = 8.0  # cluster_center 도착 후 360° spin 지속 시간 (sec).
                      # angular.z=1.0 rad/s 면 8s ≈ 458° (한 바퀴 + 여유).
 SPIN_ANGULAR_Z = 1.0 # cluster_center 도착 후 spin 각속도 (rad/s).
@@ -110,7 +110,7 @@ class RobotAgentNode(Node):
         self.rv_manager = RendezvousManager()
         self.zone_cells = set()
         self.navigating = False
-        self.nav_start_time = None   # NAV_TIMEOUT 측정용
+        self.nav_start_time = None   # nav goal 발사 시각 (stuck 은 이동량 기반으로 판정)
         self.current_goal = None
         self._goal_handle = None
         self._nav_seq = 0
@@ -119,22 +119,28 @@ class RobotAgentNode(Node):
         self.trajectory = []
         self.astar_path = []
         self.current_frontiers = []
+        # 이동량 기반 stuck 감지 — 마지막으로 STUCK_DIST 이상 이동한 위치/시각(체크포인트).
+        self._progress_pos = None
+        self._progress_time = None
 
         # 랑데뷰
         self.rv_start_time = self.get_clock().now()
         self.rv_target = None
         self.rv_arrived = False     # 랑데뷰 지점 도착 여부 (도착 후 통신 시간 대기용)
         self.rv_arrived_time = None # 도착 시각 (통신 시간 만료 판단용)
-        self._rv_retry_count = 0    # 현재 RENDEZVOUS 사이클에서 재시도한 횟수
+        self.next_rv_trigger_sec = None  # 다음 RENDEZVOUS 자율 진입 절대 시각(sim sec). _enter_rendezvous 에서 설정.
         self.last_cluster_centers = []  # 최근 cluster_info 의 centers (fallback 용)
         self.last_cluster_sizes = []
+        # [문제 3] robot_id 별 최근 K-means center. 부분 만남 시 불참 robot 구역(center-Voronoi)
+        # 제외용. 항목별 갱신하여 불참 robot 의 center 는 유지(절단 없는 정확한 제외).
+        self.last_centers_by_robot = {}
         # 다음 랑데부 위치 — 전체 만남 (participants == num_robots) 시점에 leader 가
         # 계산해 cluster_info JSON 의 `next_rv` 로 broadcast. 모든 robot 이 그 시점에
         # 동일 값 보관 → 통신 단절 중에도 같은 점으로 모일 수 있음.
-        self.next_rv_point = None
+        # bootstrap: 첫 랑데뷰 목표 = 원점(스폰 군집 위치). 첫 전체 만남서 실제값으로 갱신.
+        self.next_rv_point = (0.0, 0.0)
 
         # 맵 교환 관련
-        self.last_merge_time = 0.0
         self.in_comm_robots = set()
 
         # TF
@@ -239,61 +245,54 @@ class RobotAgentNode(Node):
         }
         self.received_maps[sender_id] = {'data': data, 'info': info}
         self.get_logger().info(f'[{self.ns}] tb3_{sender_id}의 맵 수신 ({w}x{h})')
-
-        now = _time.time()
-        if (now - self.last_merge_time) < MERGE_COOLDOWN:
-            return
-        self.last_merge_time = now
-        participants = sorted([self.robot_id] + list(self.in_comm_robots))
-        if participants[0] == self.robot_id:
-            self._run_kmeans_and_assign(participants)
+        # [문제 1] 맵 저장·합성은 상시. K-means(zone 재분배)는 RENDEZVOUS tick 의
+        # 종료 분기에서만(_run_kmeans_and_assign) 실행 — 여기서는 트리거하지 않는다.
 
     def _rv_command_cb(self, msg: Bool):
-        if not msg.data or self.state != 'EXPLORE':
+        # coordinator 는 더 이상 발행하지 않음 — 수동 트리거(ros2 topic pub)용으로만 유지.
+        if not msg.data:
+            return
+        self._enter_rendezvous()
+
+    def _enter_rendezvous(self, initial=False):
+        """INIT_SCAN/EXPLORE → RENDEZVOUS 진입. 다음 트리거 시각을 스스로 계산(자율 동기화).
+        이미 RENDEZVOUS 면 무시(중복 진입 방지)."""
+        if self.state == 'RENDEZVOUS':
             return
         self.state = 'RENDEZVOUS'
         self.rv_start_time = self.get_clock().now()
         self.rv_arrived = False
         self.rv_arrived_time = None
-        self._rv_retry_count = 0  # 새 RENDEZVOUS 사이클 — 재시도 카운터 초기화
-        # spin 진행 중이면 강제 종료 + 정지 명령 1회 publish. RENDEZVOUS 이동과
-        # spin 의 cmd_vel publish 가 동시에 흐르면 충돌.
+        # 진행 중 spin 강제 종료 + 정지 1회 — spin cmd_vel 과 랑데뷰 Nav 동시 발행 충돌 방지.
         if self._spin_end_time is not None:
             self._spin_end_time = None
-            self.cmd_vel_pub.publish(Twist())  # angular.z=0, linear.x=0 정지
-
-        # 1차: 전체 만남 시점에 합의된 next_rv_point 사용 (모든 robot 동일 값).
-        # 2차 fallback: cluster_info 가 한 번도 없었으면 대기만.
+            self.cmd_vel_pub.publish(Twist())
+        # 다음 자율 트리거 시각(모든 robot 동일 기준 → 동기화). 초기 부트스트랩은
+        # 이동 없이 즉시 만나므로 TRAVEL_WINDOW 제외.
+        now_sec = self.rv_start_time.nanoseconds / 1e9
+        period = RENDEZVOUS_PERIOD if initial else (TRAVEL_WINDOW + RENDEZVOUS_PERIOD)
+        self.next_rv_trigger_sec = now_sec + period
+        sm = String()
+        sm.data = 'RENDEZVOUS'
+        self.state_pub.publish(sm)
+        # 합의된 next_rv_point 로 이동 (bootstrap (0,0) 포함 — 항상 not None).
         if self.next_rv_point is not None:
-            rv_point = self.next_rv_point
-            source = 'sync'
-        elif self.last_cluster_centers and self.last_cluster_sizes:
-            # 첫 전체 만남 전. 자기 cluster_info 로 임시 계산 (robot 별 불일치 가능).
-            if self.merged_info is not None:
-                res = self.merged_info.resolution
-                ox = self.merged_info.origin.position.x
-                oy = self.merged_info.origin.position.y
-                map_data = self.merged_map
-            else:
-                res, ox, oy, map_data = 0.05, 0.0, 0.0, None
-            rv_point = self.rv_manager.compute_rendezvous_point(
-                self.last_cluster_centers, self.last_cluster_sizes,
-                map_data=map_data, resolution=res, origin_x=ox, origin_y=oy)
-            source = 'local'
-        else:
-            self.rv_target = None
             self._cancel_goal()
-            self.get_logger().warn(
-                f'[{self.ns}] 랑데뷰 명령 수신 → RENDEZVOUS, cluster_info 없음 (대기만)')
-            return
-
-        self.rv_target = rv_point
+            self.rv_target = self.next_rv_point
+            self._navigate_to(self.next_rv_point, reason='rendezvous')
         self.get_logger().info(
-            f'[{self.ns}] 랑데뷰 명령 수신 → RENDEZVOUS, target ({rv_point[0]:.2f}, {rv_point[1]:.2f}) [{source}]')
+            f'[{self.ns}] → RENDEZVOUS (target={self.next_rv_point}, next_trigger=+{period:.0f}s)')
 
-        # 진행 중 frontier goal 취소 후 가중 중심으로 새 goal
-        self._cancel_goal()
-        self._navigate_to(rv_point, reason='rendezvous')
+    def _to_explore(self):
+        """RENDEZVOUS → EXPLORE 복귀. next_rv_trigger_sec 은 _enter_rendezvous 에서 설정됨."""
+        self._cancel_goal()            # 이동 중이던 rv 목표 즉시 취소 (안 하면 계속 주행)
+        self.state = 'EXPLORE'
+        self.rv_target = None
+        self.rv_arrived = False
+        self.rv_arrived_time = None
+        sm = String()
+        sm.data = 'EXPLORE'
+        self.state_pub.publish(sm)
 
     def _kmeans_assignment_cb(self, msg: String):
         try:
@@ -307,6 +306,10 @@ class RobotAgentNode(Node):
             if leader not in self.in_comm_robots:
                 return
             centers = [tuple(c) for c in data['centers']]
+            # [문제 3] 부분 만남 제외용 — 참여 robot 의 center 를 robot_id 별로 보관(불참 center 유지).
+            for idx, pid in enumerate(participants):
+                if idx < len(centers):
+                    self.last_centers_by_robot[pid] = centers[idx]
             sizes = data.get('sizes', [])
             zones_data = data.get('zones', {})
             my_idx = participants.index(self.robot_id)
@@ -479,10 +482,11 @@ class RobotAgentNode(Node):
     # ══════════════════════════════════════════════════════════
 
     def _publish_shared_map(self):
-        if self.local_map is None or self.local_info is None:
+        # [transitive 공유] 자기 raw local 대신 merged_map(협업 union)을 발행 → 멀티홉 전파.
+        # 수신 측은 이를 received_maps 에 담아 다시 merge → 만난 적 없는 robot 정보도 전파됨.
+        if self.merged_map is None or self.merged_info is None:
             return
-        # GT 보정 origin 으로 broadcast — 수신 측은 origin 그대로 신뢰 가능.
-        corrected, ok = self._gt_corrected_info(self.local_info)
+        corrected, ok = self._gt_corrected_info(self.merged_info)
         if not ok:
             return  # oracle 미수신 시 broadcast 보류
         msg = OccupancyGrid()
@@ -494,7 +498,7 @@ class RobotAgentNode(Node):
         msg.info.origin.position.x = corrected['origin_x']
         msg.info.origin.position.y = corrected['origin_y']
         msg.info.origin.orientation.w = 1.0
-        msg.data = self.local_map.flatten().tolist()
+        msg.data = self.merged_map.flatten().tolist()
         self.shared_map_pub.publish(msg)
 
     def _run_kmeans_and_assign(self, participant_ids):
@@ -517,11 +521,35 @@ class RobotAgentNode(Node):
             for pid in valid_pids
         ]
 
-        # 3) K-means — valid_pids 길이로 클러스터 수 결정, seed 일관
+        # 3) K-means — valid_pids 길이로 클러스터 수 결정, seed 일관.
+        #    [문제 3] 부분 만남이면 불참 robot 구역(최근 center-Voronoi)을 occupied 로 마킹해 제외 후 분할.
         planner = ExplorationPlanner(
             num_robots=len(valid_pids), seed=self.kmeans_seed)
+        kmap = self.merged_map
+        if len(valid_pids) < self.num_robots:
+            missing = [p for p in range(self.num_robots)
+                       if p not in valid_pids and p in self.last_centers_by_robot]
+            seeds = [(p, self.last_centers_by_robot[p])
+                     for p in range(self.num_robots)
+                     if p in self.last_centers_by_robot]
+            if missing and len(seeds) >= 2:
+                rows, cols = np.where(self.merged_map == -1)   # unknown 셀만 대상
+                if len(rows) > 0:
+                    kmap = self.merged_map.copy()
+                    wx = ox + cols * res
+                    wy = oy + rows * res
+                    cxy = np.array([c for _, c in seeds], dtype=float)
+                    spid = np.array([p for p, _ in seeds])
+                    d2 = ((wx[:, None] - cxy[:, 0][None, :]) ** 2
+                          + (wy[:, None] - cxy[:, 1][None, :]) ** 2)
+                    nearest = spid[np.argmin(d2, axis=1)]
+                    mask = np.isin(nearest, missing)           # 불참 robot territory
+                    kmap[rows[mask], cols[mask]] = 100         # occupied 마킹 → K-means 샘플 제외
+                    self.get_logger().info(
+                        f"[{self.ns}] [KMEANS_PARTIAL] 불참 {missing} 구역 "
+                        f"{int(mask.sum())}셀 제외 후 {len(valid_pids)}-means")
         zones = planner.kmeans_partition(
-            self.merged_map, res, ox, oy, robot_positions)
+            kmap, res, ox, oy, robot_positions)
 
         # 진단 — K-means 결과 cluster_centers 좌표/크기 (분배 sanity 추적)
         centers_log = " ".join(
@@ -549,6 +577,9 @@ class RobotAgentNode(Node):
         # 자기 leader 일 때도 랑데뷰용 보관 (수신 측은 _kmeans_assignment_cb 에서 처리)
         self.last_cluster_centers = [tuple(c) for c in centers_native]
         self.last_cluster_sizes = list(sizes_native)
+        # [문제 3] robot_id 별 center 보관(부분 만남 제외용). 항목별 — 불참 center 는 유지.
+        for idx, pid in enumerate(valid_pids):
+            self.last_centers_by_robot[pid] = tuple(centers_native[idx])
 
         # 6) 전체 만남 cycle (valid_pids == num_robots) 일 때만 next_rv 계산.
         next_rv_field = None
@@ -584,94 +615,68 @@ class RobotAgentNode(Node):
         if self.state == 'INIT_SCAN':
             elapsed = (self.get_clock().now() - self.init_scan_start).nanoseconds / 1e9
             if elapsed > 8.0:
-                self.state = 'EXPLORE'
-                self.get_logger().info(f'[{self.ns}] INIT_SCAN → EXPLORE')
-                msg = String()
-                msg.data = 'EXPLORE'
-                self.state_pub.publish(msg)
+                # 초기 부트스트랩: 스폰 군집 상태에서 곧장 RENDEZVOUS 진입 →
+                # 전체 K-means 1회로 zone + 실제 next_rv_point 확보 후 EXPLORE.
+                self.get_logger().info(f'[{self.ns}] INIT_SCAN → RENDEZVOUS (초기 부트스트랩)')
+                self._enter_rendezvous(initial=True)
         elif self.state == 'RENDEZVOUS':
             rv_elapsed = (self.get_clock().now() - self.rv_start_time).nanoseconds / 1e9
+            self._monitor_comm()  # my_pose + in_comm_robots 최신화
 
-            # 도착 + 다른 robot 모두 통신 거리 안 → 통신 시간 5s sim 대기 후 복귀
-            self._monitor_comm()  # my_pose + in_comm_robots 갱신
+            # ① 이동 윈도우 종료: 현재 통신 범위 내 로봇들과 K-means 후 복귀
+            if rv_elapsed >= TRAVEL_WINDOW:
+                participants = sorted([self.robot_id] + list(self.in_comm_robots))
+                if len(participants) >= 2 and participants[0] == self.robot_id:
+                    self._run_kmeans_and_assign(participants)
+                self.get_logger().info(
+                    f'[{self.ns}] RENDEZVOUS 윈도우 종료 → EXPLORE (만남 {len(participants)}대)')
+                self._to_explore()
+                return
+
+            # 도착 감지 — rv_arrived 세팅 유일 지점 (분기 ②의 전제이므로 반드시 보존)
             if self.rv_target is not None and not self.rv_arrived:
                 dist_to_rv = math.hypot(self.my_x - self.rv_target[0],
                                         self.my_y - self.rv_target[1])
                 if dist_to_rv < 1.0:
                     self.rv_arrived = True
                     self.rv_arrived_time = self.get_clock().now()
-                    self.get_logger().info(
-                        f'[{self.ns}] 랑데뷰 지점 도착 — 통신 대기')
+                    self.get_logger().info(f'[{self.ns}] 랑데뷰 지점 도착 — 통신 대기')
 
+            # ② 전원 만남 + 맵 수집 완료 → 5초 교환 후 K-means + 조기 복귀
             if self.rv_arrived and self.rv_arrived_time is not None:
                 comm_elapsed = (self.get_clock().now() - self.rv_arrived_time).nanoseconds / 1e9
                 all_met = len(self.in_comm_robots) >= (self.num_robots - 1)
-                if all_met and comm_elapsed > 5.0:
-                    self.state = 'EXPLORE'
+                maps_ready = all(r in self.received_maps for r in self.in_comm_robots)
+                if all_met and maps_ready and comm_elapsed > 5.0:
+                    participants = sorted([self.robot_id] + list(self.in_comm_robots))
+                    if participants[0] == self.robot_id:
+                        self._run_kmeans_and_assign(participants)
                     self.get_logger().info(
-                        f'[{self.ns}] 통신 완료 → EXPLORE 복귀 (만남 {len(self.in_comm_robots) + 1}대)')
-                    self.rv_target = None
-                    self.rv_arrived = False
+                        f'[{self.ns}] 전원 만남 통신 완료 → EXPLORE (만남 {len(participants)}대)')
+                    self._to_explore()
                     return
 
-            if rv_elapsed > RENDEZVOUS_TIMEOUT:
-                # N회 초과 시 EXPLORE 복귀 (무한 재시도 방지)
-                if self._rv_retry_count >= RV_MAX_RETRY:
-                    self.state = 'EXPLORE'
-                    self._cancel_goal()  # stale rendezvous goal 취소 — 안 하면 계속 주행
-                    self.get_logger().warn(
-                        f'[{self.ns}] 랑데뷰 재시도 {RV_MAX_RETRY}회 모두 실패 → EXPLORE 복귀')
-                    self.rv_target = None
-                    self.rv_arrived = False
-                    return
-                # 새 rv point: 자기 + 통신 가능 robot oracle pose 들의 평균
-                # (도달 가능한 점일 가능성 ↑). oracle 없는 robot 은 제외.
-                pts = []
-                op_self = self.oracle_poses[self.robot_id]
-                if op_self is not None:
-                    pts.append((op_self[0], op_self[1]))
-                for j in self.in_comm_robots:
-                    op_j = self.oracle_poses[j]
-                    if op_j is not None:
-                        pts.append((op_j[0], op_j[1]))
-                if not pts:
-                    # oracle 정보가 전혀 없으면 재시도 불가 → EXPLORE 복귀
-                    self.state = 'EXPLORE'
-                    self._cancel_goal()  # stale rendezvous goal 취소 — 안 하면 계속 주행
-                    self.get_logger().warn(
-                        f'[{self.ns}] 랑데뷰 타임아웃 + oracle 없음 → EXPLORE 복귀')
-                    self.rv_target = None
-                    self.rv_arrived = False
-                    return
-                new_x = sum(p[0] for p in pts) / len(pts)
-                new_y = sum(p[1] for p in pts) / len(pts)
-                self._rv_retry_count += 1
-                self.rv_target = (new_x, new_y)
-                self.rv_start_time = self.get_clock().now()
-                self.rv_arrived = False
-                self.rv_arrived_time = None
-                self.get_logger().warn(
-                    f'[{self.ns}] 랑데뷰 타임아웃 → 재시도 '
-                    f'{self._rv_retry_count}/{RV_MAX_RETRY}, '
-                    f'new target ({new_x:.2f},{new_y:.2f})')
-                self._cancel_goal()
-                self._navigate_to(self.rv_target, reason='rendezvous')
+        elif self.state == 'EXPLORE':
+            # 자율 랑데뷰 트리거: 탐사 기간 경과 시 스스로 RENDEZVOUS 진입.
+            if (self.next_rv_trigger_sec is not None
+                    and self.next_rv_point is not None):
+                now_sec = self.get_clock().now().nanoseconds / 1e9
+                if now_sec >= self.next_rv_trigger_sec:
+                    self._enter_rendezvous()
 
-        # EXPLORE 의 navigate 가 NAV_TIMEOUT 이상 결과 없이 진행 중이면
-        # Nav2 BT 의 wait 무한 fallback 으로 의심 → cancel + blacklist 후 재계획.
-        # RENDEZVOUS state 는 자체 RENDEZVOUS_TIMEOUT 으로 처리하므로 제외.
-        if (self.state == 'EXPLORE' and self.navigating
-                and self.nav_start_time is not None):
-            nav_elapsed = (self.get_clock().now() - self.nav_start_time).nanoseconds / 1e9
-            if nav_elapsed > NAV_TIMEOUT:
-                stuck_goal = self.current_goal
-                self.get_logger().warn(
-                    f'[{self.ns}] navigate timeout ({nav_elapsed:.1f}s) → cancel + blacklist '
-                    f'(goal={stuck_goal})')
-                if stuck_goal is not None:
-                    key = (round(stuck_goal[0], 1), round(stuck_goal[1], 1))
-                    self.failed_goals[key] = _time.time() + BLACKLIST_TTL
-                self._cancel_goal()
+        # 이동량 기반 stuck 복구 — EXPLORE·RENDEZVOUS 공통. navigate 중인데 STUCK_DIST 미만
+        # 이동이 STUCK_TIME 지속되면 stuck 으로 보고 개입(Nav2 의 무한 wait/recovery 대비).
+        # spin/INIT_SCAN/랑데뷰 대기 중엔 navigating=False 라 자연히 안 걸림(오발동 없음).
+        if (self.navigating and self.current_goal is not None
+                and self._progress_pos is not None):
+            self._update_my_pose()
+            moved = math.hypot(self.my_x - self._progress_pos[0],
+                               self.my_y - self._progress_pos[1])
+            if moved >= STUCK_DIST:
+                self._progress_pos = (self.my_x, self.my_y)
+                self._progress_time = self.get_clock().now()
+            elif (self.get_clock().now() - self._progress_time).nanoseconds / 1e9 > STUCK_TIME:
+                self._handle_stuck()
 
     # ══════════════════════════════════════════════════════════
     # Frontier 계획 (local_map 기반)
@@ -684,7 +689,7 @@ class RobotAgentNode(Node):
         if (self._spin_end_time is not None
                 and self.get_clock().now() < self._spin_end_time):
             return
-        if self.local_map is None or self.local_info is None:
+        if self.merged_map is None or self.merged_info is None:
             return
         if self.navigating:
             if self.current_goal is not None:
@@ -692,16 +697,13 @@ class RobotAgentNode(Node):
             return
 
         # zone_cells (K-means 할당된 자기 영역) 안의 frontier 만 우선 사용.
-        # zone_cells 는 unknown 셀 집합 — frontier 의 4-이웃이 (a) bounds 안,
-        # (b) 현재 local_map 에서 unknown(==-1), (c) zone_cells 멤버 — 3가지를
-        # 동시에 만족해야 "자기 zone 쪽으로 확장 가능한 frontier" 로 본다.
-        # bounds 없으면 음수 인덱스 wrap-around, unknown 검사 없으면 다른 robot
-        # 이 이미 탐사해 known 이 된 stale zone_cells 로 오검출.
-        # zone_cells 는 oracle merged_map 기준 (row, col), local_map 도 같은
-        # oracle origin/resolution 이라 변환 불필요. K-means 전이거나 자기 zone
-        # 안에 해당 frontier 가 없으면 전체로 fallback.
-        h, w = self.local_map.shape
-        grid_frontiers_all = self.frontier_detector.detect(self.local_map)
+        # [merged 기반] frontier 검출·zone 판정 모두 merged_map(협업 관측 union) 기준.
+        # frontier 의 4-이웃이 (a) bounds 안, (b) merged_map 에서 unknown(==-1),
+        # (c) zone_cells 멤버 — 3가지를 동시에 만족해야 "자기 zone 쪽으로 확장 가능" 으로 본다.
+        # merged_map 은 남이 이미 본 곳을 known 으로 담으므로 중복 frontier 가 자연 배제됨.
+        # K-means 전이거나 자기 zone 안에 해당 frontier 가 없으면 전체로 fallback.
+        h, w = self.merged_map.shape
+        grid_frontiers_all = self.frontier_detector.detect(self.merged_map)
         if self.zone_cells:
             grid_frontiers = []
             for (r, c) in grid_frontiers_all:
@@ -709,7 +711,7 @@ class RobotAgentNode(Node):
                 for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
                     nr, nc = r + dr, c + dc
                     if 0 <= nr < h and 0 <= nc < w:
-                        if (self.local_map[nr, nc] == -1
+                        if (self.merged_map[nr, nc] == -1
                                 and (nr, nc) in self.zone_cells):
                             in_zone = True
                             break
@@ -724,9 +726,9 @@ class RobotAgentNode(Node):
             self.get_logger().info(f'[{self.ns}] Frontier 없음')
             return
 
-        res = self.local_info.resolution
-        ox = self.local_info.origin.position.x
-        oy = self.local_info.origin.position.y
+        res = self.merged_info.resolution
+        ox = self.merged_info.origin.position.x
+        oy = self.merged_info.origin.position.y
 
         world_f = self.frontier_detector.to_world(grid_frontiers, res, ox, oy)
         margin = 1   # 큰 환경의 초기 narrow local_map (10~20셀폭) 에서도 frontier 후보 살리기
@@ -741,7 +743,7 @@ class RobotAgentNode(Node):
         active_bl = self._get_active_blacklist()
         world_f_filtered = [
             (wx, wy) for (wx, wy) in world_f
-            if (round(wx, 1), round(wy, 1)) not in active_bl
+            if not self._is_blacklisted(wx, wy)
         ]
         if not world_f_filtered:
             self.failed_goals.clear()
@@ -801,8 +803,7 @@ class RobotAgentNode(Node):
         if target is None:
             c_k = self.planner.cluster_centers[self.robot_id]
             if c_k != (0.0, 0.0):
-                ck_key = (round(c_k[0], 1), round(c_k[1], 1))
-                if (ck_key not in active_bl
+                if (not self._is_blacklisted(c_k[0], c_k[1])
                         and math.hypot(self.my_x - c_k[0],
                                        self.my_y - c_k[1]) > 1.5):
                     target = c_k
@@ -818,33 +819,39 @@ class RobotAgentNode(Node):
         if target is None:
             return
 
-        # A* 도달 가능성 확인 + 시각화 path publish. 실패 시 target 좌표를 key 로
-        # blacklist 추가 후 return — frontier/cluster 동일 처리.
-        grid = np.zeros_like(self.local_map, dtype=np.uint8)
-        grid[self.local_map > 50] = 1
+        # A* 도달 가능성 확인 + 시각화 path publish. 장애물을 로봇 반경만큼 팽창(C-space)해
+        # "로봇 폭으로 통과 가능한" 경로만 인정 → Nav2 가 못 가는 좁은 틈을 목표로 안 보냄.
+        # start/goal 은 팽창맵 free 셀로 snap(벽 근접 보정). 실패 시 target 일시 blacklist.
+        grid = self._inflated_obstacle_grid()
         start = (int((self.my_y - oy) / res), int((self.my_x - ox) / res))
         goal = (int((target[1] - oy) / res), int((target[0] - ox) / res))
         if not (0 <= start[0] < h and 0 <= start[1] < w
                 and 0 <= goal[0] < h and 0 <= goal[1] < w):
             return
+        start = self._snap_to_free_cell(grid, start)
+        goal = self._snap_to_free_cell(grid, goal)
+        if start is None or goal is None:
+            self.failed_goals[(round(target[0], 1), round(target[1], 1))] = _time.time() + BLACKLIST_TTL
+            return
         path = astar(grid, start, goal)
         if not path:
-            key = (round(target[0], 1), round(target[1], 1))
-            self.failed_goals[key] = _time.time() + BLACKLIST_TTL
+            self.failed_goals[(round(target[0], 1), round(target[1], 1))] = _time.time() + BLACKLIST_TTL
             return
         astar_world = grid_path_to_world(path, res, ox, oy)
         self.astar_path = astar_world
         self._publish_astar_path(astar_world)
 
-        self._navigate_to(target, reason=target_reason)
+        # 팽창맵에서 free 로 snap 된 목표(world)로 이동 — Nav2 가 안전하게 도달 가능한 셀.
+        goal_world = (ox + goal[1] * res, oy + goal[0] * res)
+        self._navigate_to(goal_world, reason=target_reason)
 
     def _check_goal_validity(self):
-        if self.local_map is None or self.current_goal is None:
+        if self.merged_map is None or self.current_goal is None:
             return
-        res = self.local_info.resolution
-        ox = self.local_info.origin.position.x
-        oy = self.local_info.origin.position.y
-        h, w = self.local_map.shape
+        res = self.merged_info.resolution
+        ox = self.merged_info.origin.position.x
+        oy = self.merged_info.origin.position.y
+        h, w = self.merged_map.shape
         gx, gy = self.current_goal
         gc = int((gx - ox) / res)
         gr = int((gy - oy) / res)
@@ -854,7 +861,7 @@ class RobotAgentNode(Node):
                 for dc in range(-5, 6):
                     nr, nc = gr + dr, gc + dc
                     if 0 <= nr < h and 0 <= nc < w:
-                        if self.local_map[nr, nc] == -1:
+                        if self.merged_map[nr, nc] == -1:
                             has_unknown = True
                             break
                 if has_unknown:
@@ -862,6 +869,21 @@ class RobotAgentNode(Node):
             if not has_unknown:
                 self._cancel_goal()
                 self.get_logger().info(f'[{self.ns}] 목표 이미 탐사됨 → 재계획')
+
+    def _handle_stuck(self):
+        """이동량 기반 stuck 복구. EXPLORE: 막힌 목표를 일시 blacklist 후 다른 목표 재계획.
+        RENDEZVOUS: 공유 약속(rv_point)은 blacklist 안 하고 새 plan 으로 재시도(DWB 오실레이션 해소)."""
+        goal = self.current_goal
+        self.get_logger().warn(
+            f'[{self.ns}] STUCK {STUCK_TIME:.0f}s 무이동 → 복구 (state={self.state}, goal={goal})')
+        self._cancel_goal()   # navigating=False, current_goal=None
+        if self.state == 'RENDEZVOUS':
+            if self.next_rv_point is not None:
+                self.rv_target = self.next_rv_point
+                self._navigate_to(self.next_rv_point, reason='rendezvous')
+        elif goal is not None:
+            # 막힌 목표 점을 일시 blacklist (_is_blacklisted 가 반경으로 확장 적용). 다음 _plan 이 다른 곳 선택.
+            self.failed_goals[(round(goal[0], 1), round(goal[1], 1))] = _time.time() + BLACKLIST_TTL
 
     # ══════════════════════════════════════════════════════════
     # Nav2 이동
@@ -890,6 +912,10 @@ class RobotAgentNode(Node):
             f'[GOAL_ASSIGN] robot={self.ns} reason={reason} '
             f'target=({target[0]:.2f},{target[1]:.2f}) '
             f't={self.get_clock().now().nanoseconds * 1e-9:.2f}')
+        # 이동량 기반 stuck 감지용 진척 체크포인트 리셋 (새 goal 발사 시점).
+        self._update_my_pose()
+        self._progress_pos = (self.my_x, self.my_y)
+        self._progress_time = self.get_clock().now()
 
     def _goal_response_cb(self, future, seq):
         if seq != self._nav_seq:
@@ -975,6 +1001,48 @@ class RobotAgentNode(Node):
         for k in expired:
             del self.failed_goals[k]
         return set(self.failed_goals.keys())
+
+    def _is_blacklisted(self, wx, wy) -> bool:
+        """활성 blacklist 점 중 하나라도 BLACKLIST_RADIUS(m) 안이면 True (만료분 제거)."""
+        now = _time.time()
+        hit = False
+        for k in list(self.failed_goals.keys()):
+            if now >= self.failed_goals[k]:
+                del self.failed_goals[k]
+                continue
+            if math.hypot(wx - k[0], wy - k[1]) < BLACKLIST_RADIUS:
+                hit = True
+        return hit
+
+    def _inflated_obstacle_grid(self) -> np.ndarray:
+        """merged_map 의 occupied(>50)를 로봇 반경(ROBOT_INFLATE_CELLS)만큼 팽창한 장애물 grid(1=막힘).
+        A* 가 로봇 폭으로 실제 통과 가능한 경로만 찾도록 함 (scipy 없이 numpy 4-이웃 dilation)."""
+        infl = (self.merged_map > 50)
+        for _ in range(ROBOT_INFLATE_CELLS):
+            g = infl.copy()
+            g[1:, :] |= infl[:-1, :]
+            g[:-1, :] |= infl[1:, :]
+            g[:, 1:] |= infl[:, :-1]
+            g[:, :-1] |= infl[:, 1:]
+            infl = g
+        return infl.astype(np.uint8)
+
+    def _snap_to_free_cell(self, grid: np.ndarray, cell: tuple, max_r: int = 12):
+        """grid(1=장애물)에서 cell 이 막혀 있으면 가장 가까운 free 셀로 나선 탐색 snap.
+        반경 max_r 안에 free 없으면 None. (벽/문틀에 박힌 start/goal 보정)"""
+        h, w = grid.shape
+        r0, c0 = cell
+        if 0 <= r0 < h and 0 <= c0 < w and grid[r0, c0] == 0:
+            return cell
+        for rad in range(1, max_r + 1):
+            for dr in range(-rad, rad + 1):
+                for dc in range(-rad, rad + 1):
+                    if abs(dr) != rad and abs(dc) != rad:
+                        continue
+                    nr, nc = r0 + dr, c0 + dc
+                    if 0 <= nr < h and 0 <= nc < w and grid[nr, nc] == 0:
+                        return (nr, nc)
+        return None
 
     def _sample_trajectory(self):
         self._update_my_pose()

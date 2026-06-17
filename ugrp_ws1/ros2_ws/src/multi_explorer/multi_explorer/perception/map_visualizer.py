@@ -301,7 +301,9 @@ class MapRenderer:
                              astar_paths: list = None,
                              robot_positions: list = None,
                              cluster_centers: list = None,
-                             robot_frontiers: list = None):
+                             robot_frontiers: list = None,
+                             rv_point: tuple = None,
+                             centers_by_robot: dict = None):
         """
         Decentralized 4패널:
         - 좌상/우상/좌하: 각 로봇의 merged_map + frontier + 경로 + A*
@@ -330,21 +332,24 @@ class MapRenderer:
 
                 rgb = self._map_to_rgb(rdata)
 
-                # K-means 영역 오버레이
-                if cluster_centers and len(cluster_centers) >= 2:
-                    unk_mask = (rdata == -1)
-                    unk_pts = np.column_stack(np.where(unk_mask))
-                    if len(unk_pts) > 0:
-                        grid_centers = np.array([
-                            [(cy - roy) / rres, (cx - rox) / rres]
-                            for (cx, cy) in cluster_centers
-                        ])
-                        diff = unk_pts[:, None, :] - grid_centers[None, :, :]
-                        labels = np.argmin(np.sum(diff ** 2, axis=2), axis=1)
+                # K-means 영역 오버레이 — 모든 robot center 로 Voronoi, robot_id 색.
+                # 부분 만남 시 불참 로봇 center 도 유지되므로 그 구역이 보존되어 보인다.
+                if centers_by_robot and len(centers_by_robot) >= 2:
+                    rows, cols = np.where(rdata == -1)
+                    if len(rows) > 0:
+                        pids = sorted(centers_by_robot.keys())
+                        gc = np.array([
+                            [(centers_by_robot[p][1] - roy) / rres,
+                             (centers_by_robot[p][0] - rox) / rres]
+                            for p in pids])
+                        labels = np.argmin(
+                            (rows[:, None] - gc[:, 0][None, :]) ** 2
+                            + (cols[:, None] - gc[:, 1][None, :]) ** 2, axis=1)
                         alpha = 0.35
-                        for pt, label in zip(unk_pts, labels):
-                            zc = ZONE_COLORS[label % len(ZONE_COLORS)]
-                            rgb[pt[0], pt[1]] = [
+                        for k, p in enumerate(pids):
+                            sel = labels == k
+                            zc = ZONE_COLORS[p % len(ZONE_COLORS)]   # robot_id 로 색칠
+                            rgb[rows[sel], cols[sel]] = [
                                 int(128 * (1 - alpha) + zc[0] * alpha),
                                 int(128 * (1 - alpha) + zc[1] * alpha),
                                 int(128 * (1 - alpha) + zc[2] * alpha)]
@@ -378,6 +383,12 @@ class MapRenderer:
                 ax.annotate(f'R{i}', (rx, ry), textcoords='offset points',
                             xytext=(6, 6), fontsize=10, fontweight='bold',
                             color=COLORS[i])
+
+                # 랑데뷰 지점 (노란 별) — 변경 전까지 유지
+                if rv_point is not None:
+                    ax.scatter([rv_point[0]], [rv_point[1]], c='yellow',
+                               marker='*', s=400, zorder=9,
+                               edgecolors='black', linewidths=1.5)
             else:
                 ax.text(0.5, 0.5, 'No map yet', ha='center', va='center',
                         transform=ax.transAxes, fontsize=14, color='gray')
@@ -414,6 +425,12 @@ class MapRenderer:
                 ax.annotate(f'R{i}', (rx, ry), textcoords='offset points',
                             xytext=(6, 6), fontsize=10, fontweight='bold',
                             color=COLORS[i])
+
+            # 랑데뷰 지점 (노란 별) — 변경 전까지 유지
+            if rv_point is not None:
+                ax.scatter([rv_point[0]], [rv_point[1]], c='yellow',
+                           marker='*', s=400, zorder=9,
+                           edgecolors='black', linewidths=1.5)
         else:
             ax.text(0.5, 0.5, 'No monitoring map', ha='center', va='center',
                     transform=ax.transAxes, fontsize=14, color='gray')

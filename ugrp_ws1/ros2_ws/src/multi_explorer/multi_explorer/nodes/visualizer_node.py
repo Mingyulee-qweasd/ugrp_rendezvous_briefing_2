@@ -46,6 +46,8 @@ class VisualizerNode(Node):
         self.astar_paths = [[] for _ in range(NUM_ROBOTS)]
         self.robot_pos = [(0.0, 0.0)] * NUM_ROBOTS
         self.cluster_centers = None
+        self.rv_point = None        # 선정된 랑데뷰 지점 (cluster_info 의 next_rv, 변경 전까지 유지)
+        self.centers_by_robot = {}  # robot_id→center, 최근 K-means center 보관(불참 유지). zone 오버레이용.
 
         # 마지막으로 NUM_ROBOTS 대 전원이 통신 범위에서 만났을 때의
         # union view (각 robot 의 merged_map 을 한 번 더 합성).
@@ -107,13 +109,13 @@ class VisualizerNode(Node):
         self._origin_check_logged = [False] * NUM_ROBOTS
         self._res_mismatch_warned = False
 
-        # robot_agent 가 GT 보정해 broadcast 하는 raw shared_map.
-        # robot_merged_maps 는 후처리(_fill_isolated_unknown) 영향이라 평가 부적합.
+        # [평가용 raw 맵] coverage 는 raw 관측(/oracle_local_map)으로 측정한다.
+        # shared_map 은 이제 robot 간 merged 공유용(후처리됨)이라 평가엔 부적합 → oracle 직접 구독.
         self.robot_shared_maps = [None] * NUM_ROBOTS
         self.robot_shared_infos = [None] * NUM_ROBOTS
         for i, ns in enumerate(ROBOT_NS):
             self.create_subscription(
-                OccupancyGrid, f'/{ns}/shared_map',
+                OccupancyGrid, f'/oracle_local_map/{ns}',
                 lambda msg, idx=i: self._shared_map_cb(msg, idx), 10)
 
         world_qos = QoSProfile(
@@ -177,7 +179,13 @@ class VisualizerNode(Node):
         try:
             data = json.loads(msg.data)
             self.cluster_centers = [tuple(c) for c in data['centers']]
+            if 'next_rv' in data:
+                self.rv_point = tuple(data['next_rv'])   # 전체 만남 때만 갱신, 그 외 유지
             participants = data.get('participants', [])
+            # robot_id별 center 보관(참여자만 갱신 → 불참 로봇 center 유지). 부분 만남 zone 오버레이용.
+            for idx, pid in enumerate(participants):
+                if idx < len(self.cluster_centers):
+                    self.centers_by_robot[pid] = self.cluster_centers[idx]
             if len(participants) >= 2:
                 self._update_full_merge_view(participants)
         except Exception:
@@ -378,6 +386,8 @@ class VisualizerNode(Node):
             robot_positions=self.robot_pos,
             cluster_centers=self.cluster_centers,
             robot_frontiers=self.robot_frontiers,
+            rv_point=self.rv_point,
+            centers_by_robot=self.centers_by_robot,
         )
         self.get_logger().info(f'저장: {filepath}')
 

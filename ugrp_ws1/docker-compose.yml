@@ -1,7 +1,7 @@
 services:
   ros2_humble:
     image: tb3_humble:latest
-    container_name: ugrp_dev
+    container_name: ugrp_dev0
     environment:
       - DISPLAY=${DISPLAY}
       - QT_X11_NO_MITSHM=1
@@ -10,6 +10,7 @@ services:
       # Intel Arc iGPU 드라이버 미지원 → CPU 소프트웨어 렌더링 강제
       - LIBGL_ALWAYS_SOFTWARE=1
       - GALLIUM_DRIVER=llvmpipe
+      - ROS_DOMAIN_ID=42
     volumes:
       - /tmp/.X11-unix:/tmp/.X11-unix:rw
       - ./ros2_ws:/ros2_ws

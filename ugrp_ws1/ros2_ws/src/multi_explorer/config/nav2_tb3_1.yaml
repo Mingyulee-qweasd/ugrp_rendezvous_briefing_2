@@ -103,7 +103,7 @@ tb3_1/global_costmap/global_costmap:
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: true
-        map_topic: /oracle_local_map/tb3_1
+        map_topic: /tb3_1/merged_map
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
