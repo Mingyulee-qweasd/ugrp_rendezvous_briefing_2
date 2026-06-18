@@ -73,6 +73,8 @@ class VLMAllocator:
         self._init_error = None
         self._model = None
         self._seq = 0
+        self.last_reasons = {}      # 최근 호출의 로봇별 reason (RViz 표시용)
+        self.last_fallback = False  # 최근 호출이 fallback 이었는지 (RViz 태그용)
 
     def configure(self, cfg):
         v = (cfg or {}).get('vlm', {})
@@ -150,6 +152,9 @@ class VLMAllocator:
                    'latency_ms': latency_ms, 'fallback_used': False,
                    'tier': None, 'error': None})
         self._emit(self._summarize(seq, latency_ms, parsed, assign))   # ROS 로그에 VLM 답변
+        self.last_reasons = {a.get('robot_id'): (a.get('reason') or '')
+                             for a in parsed.get('assignments', []) if isinstance(a, dict)}
+        self.last_fallback = False
         return assign
 
     def _build_state(self, robots, tasks, explore_value, now,
@@ -215,6 +220,8 @@ class VLMAllocator:
                    'latency_ms': None, 'fallback_used': True,
                    'tier': f'{tier}->{used}', 'error': error})
         self._emit(f'[VLM] seq={seq} FALLBACK {tier}->{used} : {error}')
+        self.last_reasons = {}
+        self.last_fallback = True
         return assign
 
     def _emit(self, msg):

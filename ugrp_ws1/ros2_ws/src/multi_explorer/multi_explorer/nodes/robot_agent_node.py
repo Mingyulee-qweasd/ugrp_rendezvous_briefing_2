@@ -92,6 +92,9 @@ class RobotAgentNode(Node):
         self._exploration_done = False   # /exploration_done 수신 시 True → 정지·FSM 중단
         self._battery_dead = False        # /{ns}/battery ≤ 0 수신 시 True → 정지·FSM 중단
         self._wait_alloc_start = None     # WAIT_ALLOC 진입 시각 (할당 대기 타임아웃용)
+        self.coalition_peers = []         # 같은 task 받은 다른 로봇 (작업량 모델 present 카운트)
+        self._task_work = 0.0             # PERFORM 누적 작업량 (present×dt). base 도달 시 완료
+        self._perform_last_t = None       # 작업량 누적 마지막 tick 시각
 
         # 자기 로컬맵 (slam_toolbox)
         self.local_map = None
@@ -195,6 +198,8 @@ class RobotAgentNode(Node):
         # 자기 배터리 (sim 발행) → 0 이하면 정지
         self.battery_sub = self.create_subscription(
             Float32, f'/{self.ns}/battery', self._battery_cb, 10)
+        # 협동 완료 감지 — 다른 로봇이 내가 하던 task 를 끝내면 나도 정지
+        self.create_subscription(String, '/task_status', self._peer_done_cb, 10)
 
         # GT oracle pose 구독 — 모든 로봇 (자기 포함). frame_id='map'.
         # 통신 단절 framing 적용 대상 아님 (shared_map 만 적용).
@@ -334,6 +339,29 @@ class RobotAgentNode(Node):
         self.rv_arrived = False
         self.rv_arrived_time = None
 
+    def _peer_near(self, pid, pos):
+        """coalition peer pid 가 pos 반경 TASK_ARRIVE_DIST 안인지 (oracle_poses GT 기반)."""
+        if not (0 <= pid < len(self.oracle_poses)) or self.oracle_poses[pid] is None:
+            return False
+        op = self.oracle_poses[pid]
+        return math.hypot(op[0] - pos[0], op[1] - pos[1]) < TASK_ARRIVE_DIST
+
+    def _peer_done_cb(self, msg):
+        """다른 로봇이 내가 수행 중인 task 를 완료하면 나도 정지(중복 작업 방지)."""
+        if self.state != 'PERFORM_TASK':
+            return
+        try:
+            d = json.loads(msg.data)
+        except Exception:
+            return
+        if (d.get('status') == 'done' and d.get('task_id') == self.my_task_id
+                and int(d.get('robot_id', -1)) != self.robot_id):
+            self.get_logger().info(
+                f'[{self.ns}] task {self.my_task_id} 타 로봇 완료 → 정지 EXPLORE')
+            self.my_task_id = None
+            self.task_position = None
+            self.state = 'EXPLORE'
+
     def _kmeans_assignment_cb(self, msg: String):
         try:
             data = json.loads(msg.data)
@@ -397,6 +425,10 @@ class RobotAgentNode(Node):
             self.my_task_id = a['task_id']
             self.task_position = (float(a['position'][0]), float(a['position'][1]))
             self.task_duration = float(a.get('duration', 10.0))
+            asg = data.get('assignment', {})   # 같은 task 받은 다른 로봇 = coalition peers
+            self.coalition_peers = [int(k) for k, v in asg.items()
+                                    if int(k) != self.robot_id and isinstance(v, dict)
+                                    and v.get('task_id') == self.my_task_id]
             self._cancel_goal()
             self.state = 'EXECUTE_TASK'
             self.task_exec_start = self.get_clock().now()
@@ -772,11 +804,11 @@ class RobotAgentNode(Node):
             if dist < TASK_ARRIVE_DIST:
                 self._cancel_goal()
                 self.state = 'PERFORM_TASK'
-                self.perform_end_time = (self.get_clock().now()
-                                         + rclpy.duration.Duration(seconds=self.task_duration))
+                self._task_work = 0.0                    # 즉시 수행 시작 (대기 없음)
+                self._perform_last_t = self.get_clock().now()
                 self.get_logger().info(
-                    f'[{self.ns}] [TASK_ARRIVE] task {self.my_task_id} 도착 → '
-                    f'PERFORM {self.task_duration:.1f}s')
+                    f'[{self.ns}] [TASK_ARRIVE] task {self.my_task_id} 도착 → PERFORM 시작 '
+                    f'(work={self.task_duration:.0f}, peers={self.coalition_peers})')
                 return
             # 총 예산 초과 → task 포기, 탐사 복귀 (데드락 방지)
             if self.task_exec_start is not None:
@@ -804,20 +836,27 @@ class RobotAgentNode(Node):
                     self._cancel_goal()
 
         elif self.state == 'PERFORM_TASK':
-            # 그 자리에서 duration 만큼 수행 (정지). 완료 시 보고 후 EXPLORE.
-            if (self.perform_end_time is not None
-                    and self.get_clock().now() >= self.perform_end_time):
+            # 작업량 모델: present(task 반경 내 로봇 수)만큼 작업 누적. work>=base 면 완료.
+            # 먼저 도착 로봇은 즉시 누적(혼자 1배속), peer 합류 시점부터 가속(present↑).
+            self._update_my_pose()
+            now = self.get_clock().now()
+            present = 1 + sum(1 for p in self.coalition_peers
+                              if self._peer_near(p, self.task_position))
+            if self._perform_last_t is not None:
+                dt = (now - self._perform_last_t).nanoseconds / 1e9
+                self._task_work += dt * present
+            self._perform_last_t = now
+            if self._task_work >= self.task_duration:
                 rs = String()
                 rs.data = json.dumps({
                     'task_id': self.my_task_id, 'robot_id': int(self.robot_id),
                     'status': 'done',
-                    'sim_time': self.get_clock().now().nanoseconds / 1e9})
+                    'sim_time': now.nanoseconds / 1e9})
                 self.task_status_pub.publish(rs)
                 self.get_logger().info(
-                    f'[{self.ns}] [TASK_DONE] task {self.my_task_id} 완료 → EXPLORE')
+                    f'[{self.ns}] [TASK_DONE] task {self.my_task_id} 완료 (작업량 소진) → EXPLORE')
                 self.my_task_id = None
                 self.task_position = None
-                self.perform_end_time = None
                 self.state = 'EXPLORE'
 
         elif self.state == 'WAIT_ALLOC':

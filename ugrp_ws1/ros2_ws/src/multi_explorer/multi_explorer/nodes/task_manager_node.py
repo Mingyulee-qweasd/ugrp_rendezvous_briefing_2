@@ -16,7 +16,7 @@ import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String, Float32
 from geometry_msgs.msg import PoseStamped
-from visualization_msgs.msg import MarkerArray
+from visualization_msgs.msg import Marker, MarkerArray
 from nav_msgs.msg import OccupancyGrid
 from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy
 import numpy as np
@@ -93,6 +93,12 @@ class TaskManagerNode(Node):
 
         self.alloc_pub = self.create_publisher(String, '/task_allocation', 10)
         self.meta_pub = self.create_publisher(String, '/task_allocation_meta', 10)
+        # VLM/할당 결정 RViz 표시용 — 맵 상단 TEXT 마커(latched + 1Hz 재발행 → 늦은 구독자도 즉시)
+        decision_qos = QoSProfile(depth=1, durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
+                                  reliability=QoSReliabilityPolicy.RELIABLE)
+        self.decision_pub = self.create_publisher(MarkerArray, '/vlm_decision', decision_qos)
+        self._decision_text = None
+        self.create_timer(1.0, self._decision_timer)
         self.get_logger().info(
             f'Task Manager Node 시작 — mode={self.alloc_mode} '
             f'(deadline={self.deadline_mode}, coalition={self._allow_coalition})')
@@ -282,6 +288,15 @@ class TaskManagerNode(Node):
         with self._alloc_lock:
             if use_resolver:
                 assign = self.resolver.resolve(assign, robots)
+            # coalition: 한 task 에 N대 배정 정보만 부여. duration(base) 단축 X — 단축은
+            # 로봇의 작업량 모델(present 수만큼 빨리 소진)이 처리. heuristic은 resolver 로 N=1.
+            counts = {}
+            for a in assign.values():
+                if isinstance(a, dict) and 'task_id' in a:
+                    counts[a['task_id']] = counts.get(a['task_id'], 0) + 1
+            for a in assign.values():
+                if isinstance(a, dict) and 'task_id' in a:
+                    a['coalition_size'] = counts[a['task_id']]
             for r, a in assign.items():
                 if isinstance(a, dict) and 'task_id' in a:
                     self.in_progress.setdefault(a['task_id'], []).append((r, now))
@@ -297,6 +312,66 @@ class TaskManagerNode(Node):
         summ = {r: (a['task_id'] if isinstance(a, dict) else a) for r, a in assign.items()}
         self.get_logger().info(
             f'[ALLOC] seq={seq} t={now:.1f} tasks={[t["id"] for t in tasks]} -> {summ}')
+        self._decision_text = self._build_decision_text(summ, seq, now)
+        self._publish_decision_marker()
+
+    # ── RViz 표시: VLM/할당 결정 TEXT 마커 (맵 상단 중앙) ──
+    def _build_decision_text(self, summ, seq, now):
+        """RViz 상단에 띄울 결정 텍스트. VLM 모드면 로봇별 reason 포함."""
+        vlm_ok = (self.alloc_mode == 'vlm' and self.vlm is not None
+                  and not getattr(self.vlm, 'last_fallback', False))
+        reasons = (getattr(self.vlm, 'last_reasons', {})
+                   if (self.alloc_mode == 'vlm' and self.vlm) else {})
+        tag = ('VLM' if vlm_ok else 'VLM/FALLBACK') if self.alloc_mode == 'vlm' else 'HEURISTIC'
+        lines = [f'[{tag}]  seq={seq}  t={now:.0f}s']
+        for r in sorted(summ):
+            v = summ[r]
+            tgt = f'T{v}' if isinstance(v, int) and not isinstance(v, bool) else 'EXPLORE'
+            rsn = (reasons.get(r) or '').strip()
+            if len(rsn) > 44:
+                rsn = rsn[:44] + '…'
+            lines.append(f'  R{r} -> {tgt}' + (f'   ({rsn})' if rsn else ''))
+        return '\n'.join(lines)
+
+    def _top_map_info(self):
+        """merged_map 중 최대 크기 1장의 info(없으면 None) — 마커 배치 좌표 계산용."""
+        if not self.merged_maps:
+            return None
+        _, info = max(self.merged_maps.values(),
+                      key=lambda di: di[1]['height'] * di[1]['width'])
+        return info
+
+    def _publish_decision_marker(self):
+        """현재 결정 텍스트를 맵 상단 중앙 TEXT_VIEW_FACING 마커로 발행."""
+        if not self._decision_text:
+            return
+        info = self._top_map_info()
+        if info is not None:
+            px = info['origin_x'] + info['width'] * info['resolution'] / 2.0
+            py = info['origin_y'] + info['height'] * info['resolution'] + 0.5  # 맵 상단 위
+        else:
+            px, py = 0.0, 4.0   # merged_map 미수신 시 기본 위치
+        m = Marker()
+        m.header.frame_id = 'map'
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.ns = 'vlm_decision'
+        m.id = 0
+        m.type = Marker.TEXT_VIEW_FACING
+        m.action = Marker.ADD
+        m.pose.position.x = float(px)
+        m.pose.position.y = float(py)
+        m.pose.position.z = 0.5
+        m.pose.orientation.w = 1.0
+        m.scale.z = 0.35                                                # 글자 높이(m)
+        m.color.r, m.color.g, m.color.b, m.color.a = 1.0, 1.0, 0.4, 1.0  # 연노랑
+        m.text = self._decision_text
+        arr = MarkerArray()
+        arr.markers = [m]
+        self.decision_pub.publish(arr)
+
+    def _decision_timer(self):
+        """늦게 붙은 RViz 도 최신 결정을 보도록 1Hz 재발행(text 있을 때만)."""
+        self._publish_decision_marker()
 
 
 def main(args=None):
