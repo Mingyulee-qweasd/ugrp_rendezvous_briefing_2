@@ -674,6 +674,7 @@ class RobotAgentNode(Node):
         rs.data = json.dumps({'event': 'complete', 'seq': self._rv_event_seq,
                               'leader': int(self.robot_id),
                               'participants': [int(p) for p in valid_pids],
+                              'next_rv': next_rv_field,   # 전체 만남이면 [x,y], 부분 만남이면 None
                               'sim_time': self.get_clock().now().nanoseconds / 1e9})
         self.rv_status_pub.publish(rs)
         self.get_logger().info(

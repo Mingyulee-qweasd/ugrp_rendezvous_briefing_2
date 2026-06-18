@@ -13,9 +13,12 @@ ROS2 노드 — 중앙 합동(explore/task) 할당기.
 import json
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import String
+from std_msgs.msg import String, Float32
 from geometry_msgs.msg import PoseStamped
 from visualization_msgs.msg import MarkerArray
+from nav_msgs.msg import OccupancyGrid
+from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy
+import numpy as np
 
 from multi_explorer.core.task_allocator import TaskAllocator
 from multi_explorer.core.conflict_resolver import ConflictResolver
@@ -45,9 +48,16 @@ class TaskManagerNode(Node):
         self.in_progress = {}     # task_id -> (robot_id, 배정 sim_time) — 수행 중(중복배정 방지)
         self.robot_pos = {}       # rid -> (x, y)  (oracle)
         self.frontier_count = {}  # rid -> int (탐사 가치 proxy)
+        self.battery = {}         # rid -> float(%)              (VLM 입력)
+        self.coverage = 0.0       # 전체 커버리지 %              (VLM 입력)
+        self.merged_maps = {}     # rid -> (np.int8 (h,w), info)  (VLM 이미지)
+        self.rv_point = None      # 최근 랑데부 좌표 [x,y]/None   (VLM 이미지)
         self.alloc_seq = 0
         self.inprogress_timeout = 200.0  # 이보다 오래된 in_progress 는 실패로 보고 해제(backstop)
 
+        # merged_map 은 robot_agent 와 동일 latched QoS 로 받아야 수신됨
+        map_qos = QoSProfile(depth=1, durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
+                             reliability=QoSReliabilityPolicy.RELIABLE)
         for i, ns in enumerate(ROBOT_NS[:self.num_robots]):
             self.create_subscription(String, f'/{ns}/detected_tasks',
                                      lambda m, i=i: self._detected_cb(m, i), 10)
@@ -55,8 +65,13 @@ class TaskManagerNode(Node):
                                      lambda m, i=i: self._pose_cb(m, i), 10)
             self.create_subscription(MarkerArray, f'/{ns}/frontiers',
                                      lambda m, i=i: self._frontier_cb(m, i), 10)
+            self.create_subscription(Float32, f'/{ns}/battery',
+                                     lambda m, i=i: self._battery_cb(m, i), 10)
+            self.create_subscription(OccupancyGrid, f'/{ns}/merged_map',
+                                     lambda m, i=i: self._merged_cb(m, i), map_qos)
         self.create_subscription(String, '/task_status', self._status_cb, 10)
         self.create_subscription(String, '/rendezvous_status', self._rv_status_cb, 10)
+        self.create_subscription(Float32, '/coverage', self._coverage_cb, 10)
 
         self.alloc_pub = self.create_publisher(String, '/task_allocation', 10)
         self.meta_pub = self.create_publisher(String, '/task_allocation_meta', 10)
@@ -87,6 +102,21 @@ class TaskManagerNode(Node):
         # ADD(=0) 마커 수 = 그 로봇의 frontier 수 (탐사 가치 proxy)
         self.frontier_count[rid] = sum(1 for m in msg.markers if m.action == 0)
 
+    def _battery_cb(self, msg, rid):
+        self.battery[rid] = float(msg.data)
+
+    def _coverage_cb(self, msg):
+        self.coverage = float(msg.data)
+
+    def _merged_cb(self, msg, rid):
+        # merged_map(관측 union) 만 — world_map(GT) 절대 미사용. VLM 이미지 입력용.
+        h, w = msg.info.height, msg.info.width
+        data = np.array(msg.data, dtype=np.int8).reshape((h, w))
+        info = {'resolution': msg.info.resolution,
+                'origin_x': msg.info.origin.position.x,
+                'origin_y': msg.info.origin.position.y, 'height': h, 'width': w}
+        self.merged_maps[rid] = (data, info)
+
     def _status_cb(self, msg):
         try:
             d = json.loads(msg.data)
@@ -111,6 +141,7 @@ class TaskManagerNode(Node):
         if d.get('event') != 'complete':
             return
         participants = d.get('participants', list(range(self.num_robots)))
+        self.rv_point = d.get('next_rv')   # 전체 만남이면 [x,y], 부분 만남이면 None
         self._allocate(participants)
 
     # ── 합동 할당 ──
@@ -121,6 +152,11 @@ class TaskManagerNode(Node):
 
     def _allocate(self, participants):
         now = self._now()
+        # [INPUTS] Phase1 수신 확인 로그 — 검증 후 제거 예정
+        _batt = {r: round(b, 1) for r, b in self.battery.items()}
+        self.get_logger().info(
+            f'[INPUTS] batt={_batt} cov={self.coverage:.1f}% '
+            f'merged={sorted(self.merged_maps)} rv={self.rv_point}')
         # backstop: 너무 오래된 in_progress(수행 실패/보고 유실)는 해제 → 재배정 가능
         for t_id in [t for t, (r, ts) in self.in_progress.items()
                      if now - ts > self.inprogress_timeout]:

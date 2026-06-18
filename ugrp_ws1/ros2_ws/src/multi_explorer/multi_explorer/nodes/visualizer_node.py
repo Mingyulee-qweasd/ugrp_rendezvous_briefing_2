@@ -13,7 +13,7 @@ Phase 1 coverage 측정: /world_map(분모) + /tb3_X/shared_map GT 정렬 union(
 import rclpy
 from rclpy.node import Node
 from nav_msgs.msg import OccupancyGrid, Path
-from std_msgs.msg import String, Bool
+from std_msgs.msg import String, Bool, Float32
 from visualization_msgs.msg import MarkerArray
 from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy
 import numpy as np
@@ -153,6 +153,8 @@ class VisualizerNode(Node):
 
         # 탐사 종료 신호 (coverage≥95% + 전 task done/failed). latched (world_qos 재사용).
         self.done_pub = self.create_publisher(Bool, '/exploration_done', world_qos)
+        # 전체 커버리지 % — task_manager(VLM 입력)용
+        self.coverage_pub = self.create_publisher(Float32, '/coverage', 10)
 
         # _save_snapshot 과 별도 timer — robot_merged_maps None 이어도 coverage 기록.
         self.create_timer(10.0, self._record_coverage)
@@ -372,6 +374,7 @@ class VisualizerNode(Node):
         now_ns = self.get_clock().now().nanoseconds
         elapsed = (now_ns - self._exp_start_ns) * 1e-9
         self._coverage_log.append((elapsed, pct))
+        self.coverage_pub.publish(Float32(data=float(pct)))   # VLM 입력용 발행
 
         if pct >= 95.0 and not self._coverage_95_logged:
             self.get_logger().info(f'[COVERAGE] 95% 도달: {elapsed:.1f}s')
