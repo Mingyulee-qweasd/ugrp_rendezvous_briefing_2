@@ -11,6 +11,7 @@ ROS2 노드 — 중앙 합동(explore/task) 할당기.
 """
 #!/usr/bin/env python3
 import json
+import threading
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String, Float32
@@ -33,19 +34,36 @@ class TaskManagerNode(Node):
         super().__init__('task_manager_node')
         self.declare_parameter('num_robots', 3)
         self.declare_parameter('scenario_config', DEFAULT_SCENARIO_CONFIG)
+        self.declare_parameter('allocation_mode', '')   # '' → yaml allocation.mode
+        self.declare_parameter('run_id', '')
         self.num_robots = int(self.get_parameter('num_robots').value)
         scen = self.get_parameter('scenario_config').get_parameter_value().string_value
+        run_id = self.get_parameter('run_id').get_parameter_value().string_value
 
         self.cfg = ScenarioLoader(scen).load()
         self.deadline_mode = self.cfg['deadline']['mode']
-        self.allocator = TaskAllocator(num_robots=self.num_robots)
+        self.allocator = TaskAllocator(num_robots=self.num_robots)   # heuristic (폴백 겸용)
         self.allocator.configure(self.cfg)
         self.resolver = ConflictResolver()
+
+        # 할당 모드 (heuristic | vlm)
+        self.alloc_mode = (self.get_parameter('allocation_mode').get_parameter_value().string_value
+                           or self.cfg.get('allocation', {}).get('mode', 'heuristic'))
+        self._allow_coalition = bool(self.cfg.get('vlm', {}).get('allow_coalition', True))
+        self.vlm = None
+        self._vlm_busy = False
+        self._alloc_lock = threading.Lock()   # 발행/in_progress 변경 직렬화(VLM 스레드 vs executor)
+        if self.alloc_mode == 'vlm':
+            from multi_explorer.core.vlm_allocator import VLMAllocator
+            run_dir = f'/ros2_ws/map_outputs/run_{run_id}/vlm' if run_id else None
+            self.vlm = VLMAllocator(num_robots=self.num_robots, log_dir=run_dir,
+                                    fallback=self.allocator, log_fn=self.get_logger().info)
+            self.vlm.configure(self.cfg)
 
         # 상태
         self.detected = {}        # task_id -> task dict (전체 속성 + discovery_time)
         self.done = set()         # 완료된 task_id
-        self.in_progress = {}     # task_id -> (robot_id, 배정 sim_time) — 수행 중(중복배정 방지)
+        self.in_progress = {}     # task_id -> [(robot_id, 배정 sim_time), ...] — 수행 중(coalition N대 가능)
         self.robot_pos = {}       # rid -> (x, y)  (oracle)
         self.frontier_count = {}  # rid -> int (탐사 가치 proxy)
         self.battery = {}         # rid -> float(%)              (VLM 입력)
@@ -53,7 +71,7 @@ class TaskManagerNode(Node):
         self.merged_maps = {}     # rid -> (np.int8 (h,w), info)  (VLM 이미지)
         self.rv_point = None      # 최근 랑데부 좌표 [x,y]/None   (VLM 이미지)
         self.alloc_seq = 0
-        self.inprogress_timeout = 200.0  # 이보다 오래된 in_progress 는 실패로 보고 해제(backstop)
+        self.inprogress_timeout = 200.0  # 이보다 오래된 in_progress 항목은 해제(backstop)
 
         # merged_map 은 robot_agent 와 동일 latched QoS 로 받아야 수신됨
         map_qos = QoSProfile(depth=1, durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
@@ -76,7 +94,8 @@ class TaskManagerNode(Node):
         self.alloc_pub = self.create_publisher(String, '/task_allocation', 10)
         self.meta_pub = self.create_publisher(String, '/task_allocation_meta', 10)
         self.get_logger().info(
-            f'Task Manager Node 시작 — 중앙 합동 할당기 (deadline mode={self.deadline_mode})')
+            f'Task Manager Node 시작 — mode={self.alloc_mode} '
+            f'(deadline={self.deadline_mode}, coalition={self._allow_coalition})')
 
     def _now(self):
         return self.get_clock().now().nanoseconds * 1e-9
@@ -124,14 +143,20 @@ class TaskManagerNode(Node):
             return
         st = d.get('status')
         tid = d.get('task_id')
+        rid = d.get('robot_id')
         if tid is None:
             return
-        if st == 'done':
+        if st == 'done':             # 누가 완료하든 task 완료 → 전체 해제
             self.done.add(tid)
             self.detected.pop(tid, None)
             self.in_progress.pop(tid, None)
-        elif st == 'released':       # 로봇이 task 포기 → 재배정 가능하게 해제
-            self.in_progress.pop(tid, None)
+        elif st == 'released':       # 로봇이 task 포기 → 그 로봇 항목만 해제(coalition 잔여 보존)
+            if tid in self.in_progress and rid is not None:
+                self.in_progress[tid] = [(r, ts) for (r, ts) in self.in_progress[tid] if r != rid]
+                if not self.in_progress[tid]:
+                    self.in_progress.pop(tid, None)
+            else:
+                self.in_progress.pop(tid, None)
 
     def _rv_status_cb(self, msg):
         try:
@@ -142,7 +167,18 @@ class TaskManagerNode(Node):
             return
         participants = d.get('participants', list(range(self.num_robots)))
         self.rv_point = d.get('next_rv')   # 전체 만남이면 [x,y], 부분 만남이면 None
-        self._allocate(participants)
+        # VLM 트리거: ≥2 모임 + 모인 로봇 중 task 수행 중 없음(수행 중 로봇 안 빼앗음)
+        busy = {r for lst in self.in_progress.values() for (r, _) in lst}
+        if (self.alloc_mode == 'vlm' and len(participants) >= 2
+                and not any(r in busy for r in participants) and not self._vlm_busy):
+            snap = self._gather(participants)
+            has_help = snap and any(a['current_task_id'] is not None for a in snap['absent_robots'])
+            if snap is not None and (snap['tasks'] or has_help):
+                self._vlm_busy = True
+                threading.Thread(target=self._vlm_worker, args=(snap,), daemon=True).start()
+                return
+        if len(participants) >= 2:
+            self._allocate(participants)   # heuristic 동기 (또는 vlm 미트리거)
 
     # ── 합동 할당 ──
     def _effective_deadline(self, t):
@@ -150,56 +186,117 @@ class TaskManagerNode(Node):
             return float(t.get('discovery_time', 0.0)) + float(t['deadline_from_discovery'])
         return float(t['deadline_mission_start'])
 
-    def _allocate(self, participants):
-        now = self._now()
-        # [INPUTS] Phase1 수신 확인 로그 — 검증 후 제거 예정
-        _batt = {r: round(b, 1) for r, b in self.battery.items()}
-        self.get_logger().info(
-            f'[INPUTS] batt={_batt} cov={self.coverage:.1f}% '
-            f'merged={sorted(self.merged_maps)} rv={self.rv_point}')
-        # backstop: 너무 오래된 in_progress(수행 실패/보고 유실)는 해제 → 재배정 가능
-        for t_id in [t for t, (r, ts) in self.in_progress.items()
-                     if now - ts > self.inprogress_timeout]:
-            self.in_progress.pop(t_id, None)
-        busy = {r for (r, ts) in self.in_progress.values()}
+    def _backstop_and_busy(self, now):
+        """오래된 in_progress 항목 해제(backstop) + 현재 수행 중 로봇 집합 반환."""
+        for tid in list(self.in_progress):
+            kept = [(r, ts) for (r, ts) in self.in_progress[tid]
+                    if now - ts <= self.inprogress_timeout]
+            if kept:
+                self.in_progress[tid] = kept
+            else:
+                self.in_progress.pop(tid, None)
+        return {r for lst in self.in_progress.values() for (r, _) in lst}
 
-        # idle 로봇만 배정 대상 (수행 중 로봇 제외)
+    def _allocate(self, participants):
+        """heuristic 동기 할당 (in_progress task 제외)."""
+        now = self._now()
+        busy = self._backstop_and_busy(now)
         robots = {r: self.robot_pos[r] for r in participants
                   if r in self.robot_pos and r not in busy}
         if not robots:
-            return  # 배정 가능한 idle 로봇 없음
+            return
         tasks = []
         for tid, t in self.detected.items():
             if tid in self.done or tid in self.in_progress:   # 완료/수행중 제외
                 continue
-            tasks.append({'id': tid,
-                          'position': tuple(t['position']),
+            tasks.append({'id': tid, 'position': tuple(t['position']),
                           'base_duration': t['base_duration'],
                           'deadline': self._effective_deadline(t)})
         explore_value = {r: float(self.frontier_count.get(r, 0)) for r in robots}
-
         assign = self.allocator.allocate(robots, tasks, explore_value, now=now)
-        assign = self.resolver.resolve(assign, robots)
-        # 새로 배정된 task 를 in_progress 로 기록 (중복 배정 방지)
-        for r, a in assign.items():
-            if isinstance(a, dict) and 'task_id' in a:
-                self.in_progress[a['task_id']] = (r, now)
+        self._publish_assignment(assign, robots, now, use_resolver=True, tasks=tasks)
 
-        self.alloc_seq += 1
-        out = {'seq': self.alloc_seq, 'sim_time': round(now, 2), 'assignment': {}}
+    def _gather(self, participants):
+        """VLM 입력 스냅샷(executor 스레드). 모인 free 로봇·발견/진행 task·부재 로봇·이미지."""
+        now = self._now()
+        busy = self._backstop_and_busy(now)
+        robots = {r: self.robot_pos[r] for r in participants
+                  if r in self.robot_pos and r not in busy}
+        if not robots:
+            return None
+        tasks = []
+        for tid, t in self.detected.items():
+            if tid in self.done:
+                continue
+            tasks.append({'id': tid, 'position': tuple(t['position']),
+                          'base_duration': t['base_duration'],
+                          'deadline': self._effective_deadline(t),
+                          'label': t.get('label'),
+                          'required_capability': t.get('required_capability'),
+                          'in_progress_by': [r for (r, _) in self.in_progress.get(tid, [])]})
+        explore_value = {r: float(self.frontier_count.get(r, 0)) for r in robots}
+        absent = []
         for r in range(self.num_robots):
-            out['assignment'][str(r)] = assign.get(r) if r in robots else None
-        pm = String(); pm.data = json.dumps(out); self.alloc_pub.publish(pm)
+            if r not in participants:
+                doing = [tid for tid, lst in self.in_progress.items()
+                         for (rr, _) in lst if rr == r]
+                absent.append({'robot_id': r, 'current_task_id': doing[0] if doing else None})
+        return {'robots': robots, 'tasks': tasks, 'explore_value': explore_value,
+                'now': now, 'battery': dict(self.battery), 'coverage': self.coverage,
+                'image': self._render_image(participants, tasks), 'absent_robots': absent}
 
-        meta = {'seq': self.alloc_seq, 'fallback_tier': 1,
-                'num_tasks': len(tasks), 'num_robots': len(robots),
-                'deadline_mode': self.deadline_mode}
-        mm = String(); mm.data = json.dumps(meta); self.meta_pub.publish(mm)
+    def _vlm_worker(self, snap):
+        """별 스레드 — 블로킹 VLM 호출 후 발행. executor 비차단."""
+        try:
+            assign = self.vlm.allocate(
+                snap['robots'], snap['tasks'], snap['explore_value'], now=snap['now'],
+                battery=snap['battery'], coverage=snap['coverage'], image_b64=snap['image'],
+                absent_robots=snap['absent_robots'],
+                counts={'remaining': len(snap['tasks']), 'done': len(self.done)})
+            self._publish_assignment(assign, snap['robots'], snap['now'],
+                                     use_resolver=not self._allow_coalition, tasks=snap['tasks'])
+        except Exception as exc:
+            self.get_logger().warn(f'[VLM] worker 예외 → 발행 생략: {exc}')
+        finally:
+            self._vlm_busy = False
 
+    def _render_image(self, participants, tasks):
+        """merged_map(참여 중 최대 크기) + 오버레이 → base64 PNG. 없으면 None."""
+        from multi_explorer.core.vlm_image import render_state_image
+        cand = [(r, self.merged_maps[r]) for r in participants if r in self.merged_maps]
+        if not cand:
+            return None
+        _, (data, info) = max(cand, key=lambda kv: kv[1][1]['height'] * kv[1][1]['width'])
+        rob = {r: (self.robot_pos[r][0], self.robot_pos[r][1], self.battery.get(r, 100.0))
+               for r in participants if r in self.robot_pos}
+        try:
+            _, b64 = render_state_image(data, info, rob, tasks,
+                                        rv_point=self.rv_point, coverage=self.coverage)
+            return b64
+        except Exception as exc:
+            self.get_logger().warn(f'[VLM] 이미지 렌더 실패: {exc}')
+            return None
+
+    def _publish_assignment(self, assign, robots, now, use_resolver, tasks):
+        """heuristic·VLM 공용: resolver(옵션)·in_progress 기록·/task_allocation 발행·[ALLOC] 로그."""
+        with self._alloc_lock:
+            if use_resolver:
+                assign = self.resolver.resolve(assign, robots)
+            for r, a in assign.items():
+                if isinstance(a, dict) and 'task_id' in a:
+                    self.in_progress.setdefault(a['task_id'], []).append((r, now))
+            self.alloc_seq += 1
+            seq = self.alloc_seq
+            out = {'seq': seq, 'sim_time': round(now, 2), 'assignment': {}}
+            for r in range(self.num_robots):
+                out['assignment'][str(r)] = assign.get(r) if r in robots else None
+            pm = String(); pm.data = json.dumps(out); self.alloc_pub.publish(pm)
+            meta = {'seq': seq, 'num_tasks': len(tasks), 'num_robots': len(robots),
+                    'deadline_mode': self.deadline_mode}
+            mm = String(); mm.data = json.dumps(meta); self.meta_pub.publish(mm)
         summ = {r: (a['task_id'] if isinstance(a, dict) else a) for r, a in assign.items()}
         self.get_logger().info(
-            f'[ALLOC] seq={self.alloc_seq} t={now:.1f} '
-            f'tasks={[t["id"] for t in tasks]} explore_val={explore_value} -> {summ}')
+            f'[ALLOC] seq={seq} t={now:.1f} tasks={[t["id"] for t in tasks]} -> {summ}')
 
 
 def main(args=None):

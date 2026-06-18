@@ -29,6 +29,9 @@ SYSTEM_PROMPT = (
     "배터리 낮은(<20%) 로봇은 가까운 task 또는 탐사로 보수적 배정 / 커버리지가 낮으면 "
     "일부 로봇을 EXPLORE 에 배정 / 시급하거나 넓은 task 엔 여러 로봇을 같은 task 에 배정해도 된다 / "
     "미발견(목록에 없는) task_id 는 절대 생성하지 마라.\n"
+    "일부 로봇은 랑데부에 오지 않았을 수 있다(이미 task 를 수행 중일 가능성 — absent_robots 참조). "
+    "부재 로봇이 수행 중인 task 가 시급하거나 도움이 필요하면, 모인 로봇을 그 task(같은 task_id)에 "
+    "추가로 배정해 도울 수 있다(coalition).\n"
     "지정된 JSON 스키마로만, 각 로봇마다 한 항목씩 답하라."
 )
 
@@ -99,7 +102,7 @@ class VLMAllocator:
 
     def allocate(self, robots, tasks, explore_value=None, now=0.0, *,
                  battery=None, coverage=None, image_b64=None,
-                 dist_matrix=None, counts=None):
+                 dist_matrix=None, counts=None, absent_robots=None):
         self._seq += 1
         seq = self._seq
         explore_value = explore_value or {}
@@ -108,7 +111,7 @@ class VLMAllocator:
             return self._fallback(robots, tasks, explore_value, now, seq, 'init', self._init_error)
 
         state = self._build_state(robots, tasks, explore_value, now,
-                                  battery, coverage, dist_matrix, counts)
+                                  battery, coverage, dist_matrix, counts, absent_robots)
         prompt = SYSTEM_PROMPT + "\n\n## STATE\n" + json.dumps(state, ensure_ascii=False)
         parts = [self._Part.from_text(prompt)]
         if image_b64:
@@ -150,7 +153,7 @@ class VLMAllocator:
         return assign
 
     def _build_state(self, robots, tasks, explore_value, now,
-                     battery, coverage, dist_matrix, counts):
+                     battery, coverage, dist_matrix, counts, absent_robots=None):
         rids = sorted(robots)
         if dist_matrix is None:
             dist_matrix = {r: {t['id']: round(math.hypot(robots[r][0] - t['position'][0],
@@ -165,11 +168,13 @@ class VLMAllocator:
                         'position': [round(robots[r][0], 2), round(robots[r][1], 2)],
                         'battery_pct': round(battery.get(r, 100.0), 1),
                         'explore_value': explore_value.get(r, 0)} for r in rids],
+            'absent_robots': absent_robots or [],   # 안 온 로봇(주로 task 수행 중) — 도움 배정 컨텍스트
             'tasks': [{'task_id': t['id'], 'label': t.get('label'),
                        'position': [round(t['position'][0], 2), round(t['position'][1], 2)],
                        'time_to_deadline': round(t['deadline'] - now, 1),
                        'duration': t['base_duration'],
-                       'required_capability': t.get('required_capability')} for t in tasks],
+                       'required_capability': t.get('required_capability'),
+                       'in_progress_by': t.get('in_progress_by', [])} for t in tasks],
             'distance_matrix': dist_matrix,
         }
 

@@ -104,6 +104,7 @@ def generate_launch_description():
     # ── CLI 인자 (Phase 1 실험 자동화) ──
     ld.add_action(DeclareLaunchArgument('kmeans_seed', default_value='42'))
     ld.add_action(DeclareLaunchArgument('run_id', default_value=''))
+    ld.add_action(DeclareLaunchArgument('allocation_mode', default_value=''))  # ''→yaml, 'vlm'/'heuristic'
     ld.add_action(DeclareLaunchArgument(
         'scenario_config',
         default_value=os.path.join(CONFIG, 'scenario_tasks.yaml'),
@@ -176,6 +177,8 @@ def generate_launch_description():
             'use_sim_time': True,
             'num_robots': 3,
             'scenario_config': LaunchConfiguration('scenario_config'),
+            'allocation_mode': LaunchConfiguration('allocation_mode'),
+            'run_id': LaunchConfiguration('run_id'),
         }])]))
 
     # visualizer (PC 모니터링)

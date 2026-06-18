@@ -59,6 +59,7 @@ SPIN_ANGULAR_Z = 1.0 # cluster_center 도착 후 spin 각속도 (rad/s).
 TASK_ARRIVE_DIST = 1.0    # task 도착 판정 거리 (m) — 랑데부 도착 기준과 동일
 TASK_NAV_TIMEOUT = 60.0   # EXECUTE_TASK 의 nav goal 무응답 시 cancel→재발사 (sim sec)
 TASK_EXEC_BUDGET = 150.0  # EXECUTE_TASK 총 예산 초과 시 task 포기 → EXPLORE (sim sec)
+ALLOC_WAIT = 45.0         # WAIT_ALLOC: 랑데부 후 /task_allocation 대기 상한 (sim sec). VLM latency(~26s)+여유. 초과 시 EXPLORE
 
 # RViz 시각화 — 로봇별 구분 색 (frontier·rendezvous 마커 공용). robot_id 로 인덱싱.
 ROBOT_COLORS = [(0.9, 0.1, 0.1), (0.1, 0.8, 0.2), (0.2, 0.4, 1.0)]  # tb3_0 빨강 / tb3_1 초록 / tb3_2 파랑
@@ -90,6 +91,7 @@ class RobotAgentNode(Node):
         self.init_scan_start = self.get_clock().now()
         self._exploration_done = False   # /exploration_done 수신 시 True → 정지·FSM 중단
         self._battery_dead = False        # /{ns}/battery ≤ 0 수신 시 True → 정지·FSM 중단
+        self._wait_alloc_start = None     # WAIT_ALLOC 진입 시각 (할당 대기 타임아웃용)
 
         # 자기 로컬맵 (slam_toolbox)
         self.local_map = None
@@ -323,6 +325,15 @@ class RobotAgentNode(Node):
         sm.data = 'EXPLORE'
         self.state_pub.publish(sm)
 
+    def _enter_wait_alloc(self):
+        """랑데부 후 /task_allocation 올 때까지 정지 대기(WAIT_ALLOC). _task_allocation_cb 가 해소."""
+        self._cancel_goal()
+        self.state = 'WAIT_ALLOC'
+        self._wait_alloc_start = self.get_clock().now()
+        self.rv_target = None
+        self.rv_arrived = False
+        self.rv_arrived_time = None
+
     def _kmeans_assignment_cb(self, msg: String):
         try:
             data = json.loads(msg.data)
@@ -394,8 +405,10 @@ class RobotAgentNode(Node):
                 f'[{self.ns}] [TASK_ASSIGN] seq={seq} task {self.my_task_id} → EXECUTE_TASK '
                 f'target=({self.task_position[0]:.2f},{self.task_position[1]:.2f})')
         else:
-            # 'EXPLORE' 또는 None → task 없음 (기존 탐사 유지)
+            # 'EXPLORE' 또는 None → task 없음
             self.my_task_id = None
+            if self.state == 'WAIT_ALLOC':   # 할당 대기 중이었으면 이제 탐사로
+                self._to_explore()
 
     # ══════════════════════════════════════════════════════════
     # 자체 맵 합성 (map_merger.py)
@@ -707,9 +720,13 @@ class RobotAgentNode(Node):
                 participants = sorted([self.robot_id] + list(self.in_comm_robots))
                 if len(participants) >= 2 and participants[0] == self.robot_id:
                     self._run_kmeans_and_assign(participants)
-                self.get_logger().info(
-                    f'[{self.ns}] RENDEZVOUS 윈도우 종료 → EXPLORE (만남 {len(participants)}대)')
-                self._to_explore()
+                if len(participants) >= 2:    # ≥2 만남 → 할당 대기(부분 만남도 VLM 트리거됨)
+                    self.get_logger().info(
+                        f'[{self.ns}] RENDEZVOUS 윈도우 종료 → WAIT_ALLOC (만남 {len(participants)}대)')
+                    self._enter_wait_alloc()
+                else:
+                    self.get_logger().info(f'[{self.ns}] RENDEZVOUS 윈도우 종료 → EXPLORE (혼자)')
+                    self._to_explore()
                 return
 
             # 도착 감지 — rv_arrived 세팅 유일 지점 (분기 ②의 전제이므로 반드시 보존)
@@ -731,8 +748,8 @@ class RobotAgentNode(Node):
                     if participants[0] == self.robot_id:
                         self._run_kmeans_and_assign(participants)
                     self.get_logger().info(
-                        f'[{self.ns}] 전원 만남 통신 완료 → EXPLORE (만남 {len(participants)}대)')
-                    self._to_explore()
+                        f'[{self.ns}] 전원 만남 통신 완료 → WAIT_ALLOC (만남 {len(participants)}대)')
+                    self._enter_wait_alloc()
                     return
 
         elif self.state == 'EXPLORE':
@@ -802,6 +819,13 @@ class RobotAgentNode(Node):
                 self.task_position = None
                 self.perform_end_time = None
                 self.state = 'EXPLORE'
+
+        elif self.state == 'WAIT_ALLOC':
+            # 랑데부 후 /task_allocation 대기(정지). 도착하면 _task_allocation_cb 가 전이.
+            waited = (self.get_clock().now() - self._wait_alloc_start).nanoseconds / 1e9
+            if waited > ALLOC_WAIT:
+                self.get_logger().warn(f'[{self.ns}] 할당 대기 {ALLOC_WAIT:.0f}s 초과 → EXPLORE')
+                self._to_explore()
 
         # 이동량 기반 stuck 복구 — EXPLORE·RENDEZVOUS 공통. navigate 중인데 STUCK_DIST 미만
         # 이동이 STUCK_TIME 지속되면 stuck 으로 보고 개입(Nav2 의 무한 wait/recovery 대비).

@@ -21,6 +21,9 @@ _DEFAULTS = {
     'coalition': {'enabled': False, 'r': 0.5, 'min_duration': 0.5},
     'detection': {'range': 4.0},
     'battery': {'capacity': 100.0, 'drain_per_meter': 1.0, 'drain_task_per_sec': 0.5},
+    'allocation': {'mode': 'heuristic'},
+    'vlm': {'model': 'gemini-2.5-flash', 'location': 'us-central1', 'temperature': 0.1,
+            'key_path': '/secrets/gcp_key.json', 'allow_coalition': True, 'log_responses': True},
     'capabilities': ['A', 'B', 'C'],
     'robots': {
         'max_speed': 0.26,

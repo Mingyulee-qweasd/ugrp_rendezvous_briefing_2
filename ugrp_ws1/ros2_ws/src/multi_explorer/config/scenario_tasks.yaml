@@ -25,6 +25,17 @@ battery:                     # 로봇 배터리 모델 (virtual_simulator 가 �
   drain_per_meter: 1.0       # 이동 1m당 소모 (%/m) — 맵 스케일에 맞춰 튜닝([BATTERY] 로그의 이동m 참고)
   drain_task_per_sec: 0.5    # PERFORM_TASK(정지 수행) 중 초당 추가 소모 (%/s)
 
+allocation:
+  mode: heuristic            # heuristic(최적화) | vlm(Gemini 호출). launch arg allocation_mode 로 override 가능
+
+vlm:                         # mode=vlm 일 때만 사용 (Vertex AI Gemini)
+  model: gemini-2.5-flash    # us-central1/global 동작 확인됨 (2.0-flash·1.5 계열은 404)
+  location: us-central1
+  temperature: 0.1
+  key_path: /secrets/gcp_key.json   # 컨테이너 마운트 경로 (docker-compose volume)
+  allow_coalition: true      # 한 task 다수 로봇 허용(resolver 우회) — 도움/협동
+  log_responses: true
+
 capabilities: [A, B, C]      # 추상 역량 종류 (baseline cost 미사용; 후속 필터/VLM 용)
 
 robots:                      # 3대, 동질 속도, capability 2개씩 겹침
