@@ -20,6 +20,7 @@ _DEFAULTS = {
              'miss_penalty': 1000.0, 'eps': 1.0},
     'coalition': {'enabled': False, 'r': 0.5, 'min_duration': 0.5},
     'detection': {'range': 4.0},
+    'battery': {'capacity': 100.0, 'drain_per_meter': 1.0, 'drain_task_per_sec': 0.5},
     'capabilities': ['A', 'B', 'C'],
     'robots': {
         'max_speed': 0.26,

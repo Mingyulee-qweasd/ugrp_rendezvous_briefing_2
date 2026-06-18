@@ -60,7 +60,9 @@ RUN pip3 install --no-cache-dir \
     opencv-python-headless \
     matplotlib \
     pandas \
-    transforms3d
+    transforms3d \
+    "google-cloud-aiplatform>=1.60" \
+    Pillow
 
 # --- 환경 변수 ---
 ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp

@@ -13,7 +13,7 @@ Phase 1 coverage 측정: /world_map(분모) + /tb3_X/shared_map GT 정렬 union(
 import rclpy
 from rclpy.node import Node
 from nav_msgs.msg import OccupancyGrid, Path
-from std_msgs.msg import String
+from std_msgs.msg import String, Bool
 from visualization_msgs.msg import MarkerArray
 from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy
 import numpy as np
@@ -23,6 +23,26 @@ from datetime import datetime
 
 from multi_explorer.perception.map_visualizer import MapRenderer
 from multi_explorer.perception.map_merger import MapMerger
+
+
+# 탐사 종료 트리거 임계 — coverage 이 이상 + 전 task done/failed 면 /exploration_done 발행
+COVERAGE_DONE_PCT = 95.0
+
+
+def _task_color_state(color):
+    """sim /task_markers CUBE 색 (r,g,b) → 4-상태. tolerant 매칭.
+
+    회색(0.5,0.5,0.5)=undiscovered / 노랑(1,1,0)=discovered /
+    초록(0,1,0)=done / 빨강(1,0,0)=failed.
+    """
+    r, g, b = color
+    if r < 0.3 and g > 0.7 and b < 0.3:
+        return 'done'
+    if r > 0.7 and g < 0.3 and b < 0.3:
+        return 'failed'
+    if r > 0.7 and g > 0.7 and b < 0.3:
+        return 'discovered'
+    return 'undiscovered'
 
 NUM_ROBOTS = 3
 ROBOT_NS = ['tb3_0', 'tb3_1', 'tb3_2']
@@ -99,6 +119,7 @@ class VisualizerNode(Node):
         # sim_time 기준 시작점. /clock 첫 수신 시 _init_clock_check 가 고정.
         self._exp_start_ns = None
         self._coverage_95_logged = False
+        self._exploration_done_sent = False
 
         # 0.5s polling — get_clock().now() 가 0 이면 /clock 미수신.
         self._clock_init_timer = self.create_timer(0.5, self._init_clock_check)
@@ -129,6 +150,9 @@ class VisualizerNode(Node):
         # GT task 마커(sim 발행) — PNG 스냅샷 오버레이용. 관찰자 전용(로봇 의사결정 무관).
         self.create_subscription(
             MarkerArray, '/task_markers', self._task_markers_cb, 10)
+
+        # 탐사 종료 신호 (coverage≥95% + 전 task done/failed). latched (world_qos 재사용).
+        self.done_pub = self.create_publisher(Bool, '/exploration_done', world_qos)
 
         # _save_snapshot 과 별도 timer — robot_merged_maps None 이어도 coverage 기록.
         self.create_timer(10.0, self._record_coverage)
@@ -353,6 +377,8 @@ class VisualizerNode(Node):
             self.get_logger().info(f'[COVERAGE] 95% 도달: {elapsed:.1f}s')
             self._coverage_95_logged = True
 
+        self._check_exploration_done(pct, elapsed)
+
         self._save_coverage_csv()
 
     def _save_coverage_csv(self):
@@ -361,6 +387,32 @@ class VisualizerNode(Node):
             f.write('elapsed_sec,coverage_pct\n')
             for elapsed, pct in self._coverage_log:
                 f.write(f'{elapsed:.1f},{pct:.2f}\n')
+
+    def _check_exploration_done(self, pct, elapsed):
+        """종료 트리거: coverage≥95% AND 전 task done/failed(노랑·회색 0개) → 1회 발행.
+
+        discovered(노랑·수행대기) 또는 undiscovered(회색·미발견) 가 하나라도 있으면
+        종료하지 않는다. task 마커 미수신(self.tasks 빈 list) 이면 평가 보류.
+        """
+        if self._exploration_done_sent or pct < COVERAGE_DONE_PCT or not self.tasks:
+            return
+        states = [_task_color_state(t['color']) for t in self.tasks]
+        if any(s in ('discovered', 'undiscovered') for s in states):
+            return
+        self._exploration_done_sent = True
+        self.done_pub.publish(Bool(data=True))
+        done = sum(s == 'done' for s in states)
+        failed = sum(s == 'failed' for s in states)
+        self.get_logger().info(
+            f'[EXPLORATION DONE] coverage={pct:.1f}% (>= {COVERAGE_DONE_PCT}), '
+            f'task done={done} failed={failed} / total={len(states)} @ {elapsed:.1f}s '
+            f'→ /exploration_done 발행 (로봇 정지)')
+        try:
+            with open(os.path.join(self.save_dir, 'exploration_done.txt'), 'w') as f:
+                f.write(f'elapsed_sec={elapsed:.1f}\ncoverage_pct={pct:.2f}\n'
+                        f'task_done={done}\ntask_failed={failed}\ntask_total={len(states)}\n')
+        except Exception as exc:
+            self.get_logger().warn(f'exploration_done.txt 저장 실패: {exc}')
 
     def _save_snapshot(self):
         if not any(m is not None for m in self.robot_merged_maps):

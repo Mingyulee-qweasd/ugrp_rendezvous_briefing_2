@@ -27,5 +27,11 @@ __pycache__/
 # === git bundle 백업 (실수로 repo 안에 생성될 경우 대비) ===
 *.bundle
 
+# === GCP 서비스계정 키 / 비밀 (절대 커밋 금지) ===
+/aprl-general-*.json
+*-service-account*.json
+*gcp*key*.json
+/secrets/
+
 # 참고: ROS2 빌드 산출물(build/install/log/map_outputs/frames_*)은
 #       ugrp_ws1/.gitignore 가 이미 처리한다.

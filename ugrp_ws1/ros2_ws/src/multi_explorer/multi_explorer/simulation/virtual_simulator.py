@@ -28,7 +28,7 @@ from rosgraph_msgs.msg import Clock
 from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy
 from PIL import Image
 import json
-from std_msgs.msg import String
+from std_msgs.msg import String, Float32
 from multi_explorer.simulation.scenario_loader import ScenarioLoader
 
 DEFAULT_MAP_YAML = '/ros2_ws/src/multi_explorer/maps/turtlebot3_house.yaml'
@@ -81,6 +81,8 @@ class VirtualRobot:
         self.id = robot_id
         self.vx = 0.0
         self.vtheta = 0.0
+        self.battery = 100.0            # 현재 배터리 (%) — Node __init__ 에서 capacity 로 재설정
+        self.cumulative_distance = 0.0  # 누적 이동거리 (m) — calibration 용
 
 
 class VirtualSimulator(Node):
@@ -141,6 +143,23 @@ class VirtualSimulator(Node):
         self.world_tasks = self._scenario['tasks']            # 전체 속성 (GT)
         self.detect_range = float(self._scenario['detection']['range'])
         self.deadline_mode = self._scenario['deadline']['mode']
+
+        # ── 배터리 모델 (MVP: 계산·발행·표시만, 거동 무영향) ──
+        # 이동거리 비례 소모 + PERFORM_TASK 중 시간 기반 가속 소모.
+        batt = self._scenario.get('battery', {})
+        self.batt_capacity = float(batt.get('capacity', 100.0))
+        self.batt_k_move = float(batt.get('drain_per_meter', 1.0))
+        self.batt_k_task = float(batt.get('drain_task_per_sec', 0.5))
+        for robot in self.robots:
+            robot.battery = self.batt_capacity
+        self.robot_state = ['INIT_SCAN'] * NUM_ROBOTS   # /{ns}/agent_state 최신값 (performing 판정용)
+        self._battery_tick = 0
+        self._last_batt_log = 0.0
+        self.battery_pubs = [self.create_publisher(Float32, f'/{ns}/battery', 10)
+                             for ns in ROBOT_NS[:NUM_ROBOTS]]
+        for i, ns in enumerate(ROBOT_NS[:NUM_ROBOTS]):
+            self.create_subscription(String, f'/{ns}/agent_state',
+                                     lambda m, i=i: self._agent_state_cb(m, i), 10)
         self.task_discovered = {}    # task_id -> 팀 최초 발견 sim-time
         self.task_done = {}          # task_id -> 완료 sim-time
         self._robot_detected = [set() for _ in range(NUM_ROBOTS)]  # 로봇별 발행済
@@ -199,6 +218,10 @@ class VirtualSimulator(Node):
         do_oracle_map = (self._oracle_map_tick == 0)
 
         for robot in self.robots:
+            prev_x, prev_y = robot.x, robot.y
+            if robot.battery <= 0.0:        # 배터리 사망 → 작동 불가(잔여 cmd_vel 무시)
+                robot.vx = 0.0
+                robot.vtheta = 0.0
             robot.theta += robot.vtheta * dt
             nx = robot.x + robot.vx * math.cos(robot.theta) * dt
             ny = robot.y + robot.vx * math.sin(robot.theta) * dt
@@ -206,6 +229,7 @@ class VirtualSimulator(Node):
             if self.map_grid[r, c] == 0:
                 robot.x = nx
                 robot.y = ny
+            self._update_battery(robot, prev_x, prev_y, dt)   # 실제 이동거리·performing 반영
             self._lidar(robot)
             self._tf(robot)
             self._odom(robot)
@@ -214,6 +238,9 @@ class VirtualSimulator(Node):
             if do_oracle_map:
                 self._oracle_local_map(robot)
         self._markers()
+        self._battery_tick = (self._battery_tick + 1) % 4   # ~5Hz
+        if self._battery_tick == 0:
+            self._publish_battery()
         self._task_marker_tick = (self._task_marker_tick + 1) % 10  # ~2Hz
         if self._task_marker_tick == 0:
             self._publish_task_markers()
@@ -361,10 +388,64 @@ class VirtualSimulator(Node):
             m.scale.x = m.scale.y = 0.3
             m.scale.z = 0.2
             c = colors[robot.id % len(colors)]
+            if robot.battery <= 0.0:
+                c = (0.4, 0.4, 0.4)   # 배터리 사망 → 회색
             m.color.r = float(c[0]); m.color.g = float(c[1])
             m.color.b = float(c[2]); m.color.a = 1.0
             arr.markers.append(m)
+
+            # 배터리 % 텍스트 (로봇 위, 레벨별 색)
+            txt = Marker()
+            txt.header.frame_id = 'map'
+            txt.header.stamp = self._ros_time()
+            txt.ns = 'battery'; txt.id = robot.id
+            txt.type = Marker.TEXT_VIEW_FACING
+            txt.action = Marker.ADD
+            txt.pose.position.x = robot.x
+            txt.pose.position.y = robot.y
+            txt.pose.position.z = 0.6
+            txt.scale.z = 0.25
+            br, bg, bb = self._battery_color(robot.battery)
+            txt.color.r = br; txt.color.g = bg; txt.color.b = bb; txt.color.a = 1.0
+            txt.text = (f'{ROBOT_NS[robot.id]} DEAD' if robot.battery <= 0.0
+                        else f'{ROBOT_NS[robot.id]} {robot.battery:.0f}%')
+            arr.markers.append(txt)
         self.marker_pub.publish(arr)
+
+    def _battery_color(self, level):
+        """배터리 레벨(%) → RViz 텍스트 색. 초록>50, 노랑 20–50, 빨강<20."""
+        pct = level / max(1e-6, self.batt_capacity) * 100.0
+        if pct > 50.0:
+            return (0.1, 0.9, 0.1)
+        if pct > 20.0:
+            return (1.0, 0.85, 0.0)
+        return (1.0, 0.1, 0.1)
+
+    def _agent_state_cb(self, msg, rid):
+        """로봇 FSM 상태 최신값 보관 (PERFORM_TASK 가속 소모 판정용)."""
+        self.robot_state[rid] = msg.data
+
+    def _update_battery(self, robot, prev_x, prev_y, dt):
+        """이동거리 비례 + PERFORM_TASK 중 시간 기반 가속 소모. clamp[0, capacity]."""
+        d_move = math.hypot(robot.x - prev_x, robot.y - prev_y)  # 충돌로 못 움직이면 0
+        robot.cumulative_distance += d_move
+        drain = self.batt_k_move * d_move
+        if self.robot_state[robot.id] == 'PERFORM_TASK':
+            drain += self.batt_k_task * dt
+        robot.battery = max(0.0, min(self.batt_capacity, robot.battery - drain))
+
+    def _publish_battery(self):
+        """per-robot 배터리(%) 발행 + 주기적 calibration 로그(배터리·누적 이동거리)."""
+        for i, robot in enumerate(self.robots):
+            msg = Float32()
+            msg.data = float(robot.battery)
+            self.battery_pubs[i].publish(msg)
+        if self._sim_time - self._last_batt_log >= 10.0:
+            self._last_batt_log = self._sim_time
+            summ = {ROBOT_NS[r.id]: (round(r.battery, 1), round(r.cumulative_distance, 1))
+                    for r in self.robots}
+            self.get_logger().info(
+                f'[BATTERY] t={self._sim_time:.0f}s (배터리%, 이동m)={summ}')
 
     # ── Task allocation: GT 주입·발견·4-상태 시각화 (로봇 의사결정엔 미사용) ──
     def _publish_world_tasks(self):

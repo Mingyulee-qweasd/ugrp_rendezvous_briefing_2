@@ -28,7 +28,7 @@ from rclpy.action import ActionClient
 from nav_msgs.msg import OccupancyGrid, Path, MapMetaData
 from geometry_msgs.msg import PoseStamped, Twist
 from nav2_msgs.action import NavigateToPose
-from std_msgs.msg import String, Bool
+from std_msgs.msg import String, Bool, Float32
 from visualization_msgs.msg import Marker, MarkerArray
 from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy
 from tf2_ros import Buffer, TransformListener
@@ -88,6 +88,8 @@ class RobotAgentNode(Node):
         # ── 상태 ──
         self.state = 'INIT_SCAN'
         self.init_scan_start = self.get_clock().now()
+        self._exploration_done = False   # /exploration_done 수신 시 True → 정지·FSM 중단
+        self._battery_dead = False        # /{ns}/battery ≤ 0 수신 시 True → 정지·FSM 중단
 
         # 자기 로컬맵 (slam_toolbox)
         self.local_map = None
@@ -185,6 +187,12 @@ class RobotAgentNode(Node):
         # /task_markers)는 구독하지 않음 — 미발견 task 를 로봇이 알면 안 됨.
         self.task_alloc_sub = self.create_subscription(
             String, '/task_allocation', self._task_allocation_cb, 10)
+        # 탐사 종료 신호 (visualizer: coverage≥95% + 전 task done/failed) → 정지
+        self.exp_done_sub = self.create_subscription(
+            Bool, '/exploration_done', self._exploration_done_cb, 10)
+        # 자기 배터리 (sim 발행) → 0 이하면 정지
+        self.battery_sub = self.create_subscription(
+            Float32, f'/{self.ns}/battery', self._battery_cb, 10)
 
         # GT oracle pose 구독 — 모든 로봇 (자기 포함). frame_id='map'.
         # 통신 단절 framing 적용 대상 아님 (shared_map 만 적용).
@@ -676,6 +684,11 @@ class RobotAgentNode(Node):
     # ══════════════════════════════════════════════════════════
 
     def _tick(self):
+        # 현재 FSM 상태를 매 tick 발행 — sim 배터리 모델이 PERFORM_TASK 가속 소모 판정에 사용.
+        # (기존엔 RENDEZVOUS/EXPLORE 전이에서만 발행 → EXECUTE/PERFORM/DONE 누락됐음.)
+        self.state_pub.publish(String(data=self.state))
+        if self._exploration_done or self._battery_dead:   # 종료 신호 또는 배터리 사망 → FSM 중단
+            return
         self._publish_rv_marker()   # 랑데부 지점 마커 갱신 (rv_target/next_rv_point 없으면 DELETE)
         if self.state == 'INIT_SCAN':
             elapsed = (self.get_clock().now() - self.init_scan_start).nanoseconds / 1e9
@@ -1097,13 +1110,37 @@ class RobotAgentNode(Node):
         self.nav_start_time = None
         self._current_nav_reason = None
 
+    def _exploration_done_cb(self, msg):
+        """탐사 종료 신호 → goal 취소 + 즉시 정지 + FSM 중단 (1회만)."""
+        if not msg.data or self._exploration_done:
+            return
+        self._exploration_done = True
+        self._cancel_goal()
+        self._spin_end_time = None
+        self.cmd_vel_pub.publish(Twist())   # 0 속도 — 즉시 정지
+        self.get_logger().info(
+            f'[{self.ns}] 탐사 종료 신호 수신 → 정지 (직전 state={self.state})')
+        self.state = 'DONE'
+
+    def _battery_cb(self, msg):
+        """배터리 0% → goal 취소 + 즉시 정지 + FSM 중단 (1회, 영구). _exploration_done_cb 미러."""
+        if msg.data > 0.0 or self._battery_dead:
+            return
+        self._battery_dead = True
+        self._cancel_goal()
+        self._spin_end_time = None
+        self.cmd_vel_pub.publish(Twist())   # 0 속도 — 즉시 정지
+        self.get_logger().info(
+            f'[{self.ns}] 배터리 0% → 정지 (직전 state={self.state})')
+        self.state = 'DEAD'
+
     def _spin_tick(self):
         """cluster_center 도착 후 360° spin — SPIN_DURATION 동안 angular.z 만 publish.
 
         _spin_end_time 이 None 이면 아무 동작 안 함. 활성 중에는 0.1s 주기로
         angular.z 명령을 cmd_vel 에 publish. 종료 시점에 한 번 정지 명령 publish.
         """
-        if self._spin_end_time is None:
+        if self._exploration_done or self._battery_dead or self._spin_end_time is None:
             return
         now = self.get_clock().now()
         if now < self._spin_end_time:
@@ -1230,7 +1267,7 @@ class RobotAgentNode(Node):
             m.pose.position.x = float(pt[0])
             m.pose.position.y = float(pt[1])
             m.pose.orientation.w = 1.0
-            m.scale.x = m.scale.y = 0.6
+            m.scale.x = m.scale.y = 2.0   # 지름 2.0m = 반지름 1.0m (도착 판정 dist_to_rv < 1.0 과 일치)
             m.scale.z = 0.4
             cr, cg, cb = ROBOT_COLORS[self.robot_id % len(ROBOT_COLORS)]
             m.color.r, m.color.g, m.color.b, m.color.a = cr, cg, cb, 0.5
