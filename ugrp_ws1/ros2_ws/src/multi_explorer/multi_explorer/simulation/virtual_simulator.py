@@ -31,7 +31,7 @@ import json
 from std_msgs.msg import String, Float32
 from multi_explorer.simulation.scenario_loader import ScenarioLoader
 
-DEFAULT_MAP_YAML = '/ros2_ws/src/multi_explorer/maps/turtlebot3_house.yaml'
+DEFAULT_MAP_YAML = '/ros2_ws/src/multi_explorer/maps/turtlebot3_house2.yaml'
 DEFAULT_SCENARIO_CONFIG = '/ros2_ws/src/multi_explorer/config/scenario_tasks.yaml'
 
 ROBOT_SPEED = 0.26
@@ -42,7 +42,9 @@ NUM_ROBOTS = 3
 ROBOT_NS = ['tb3_0', 'tb3_1', 'tb3_2']
 # PGM grid 중심이 world (0, 0) 이 되도록 e7_1.yaml origin 을 (-25,-25) 로 세팅함.
 # robot 시작은 그 중심 근처 free 영역 (PGM grid 500,500 = world 0,0). 셋 다 COMM_RANGE(3m) 안.
-ROBOT_STARTS = [(0.0, 0.0), (0.5, 0.0), (0.25, 0.4)]
+ROBOT_STARTS = [(-0.05, 0.4), (0.55, 0.4), (0.25, 0.4)]
+MIN_ROBOT_SEP = 0.25   # 로봇 중심 간 최소 거리(m) — 서로 통과/병합 방지. TASK_ARRIVE_DIST(1.0)
+                       # 보다 작아 rendezvous·coalition(가까이 모임)은 안 깨진다.
 
 
 def _load_map(yaml_path):
@@ -206,6 +208,19 @@ class VirtualSimulator(Node):
         return (np.clip(row, 0, self.grid_h - 1),
                 np.clip(col, 0, self.grid_w - 1))
 
+    def _robot_blocked(self, robot, nx, ny):
+        """새 위치가 다른 로봇과 MIN_ROBOT_SEP 안으로 '가까워지는' 이동이면 True(거부).
+        멀어지는 방향은 항상 허용 → 이미 모여있어도(rendezvous) stuck 안 됨."""
+        for other in self.robots:
+            if other.id == robot.id:
+                continue
+            d_new = math.hypot(nx - other.x, ny - other.y)
+            if d_new < MIN_ROBOT_SEP:
+                d_cur = math.hypot(robot.x - other.x, robot.y - other.y)
+                if d_new < d_cur:   # 더 가까워지며 침범 → 막음 (멀어지는 건 통과)
+                    return True
+        return False
+
     def update(self):
         dt = 1.0 / UPDATE_HZ
         self._sim_time += dt
@@ -226,7 +241,7 @@ class VirtualSimulator(Node):
             nx = robot.x + robot.vx * math.cos(robot.theta) * dt
             ny = robot.y + robot.vx * math.sin(robot.theta) * dt
             r, c = self._w2g(nx, ny)
-            if self.map_grid[r, c] == 0:
+            if self.map_grid[r, c] == 0 and not self._robot_blocked(robot, nx, ny):
                 robot.x = nx
                 robot.y = ny
             self._update_battery(robot, prev_x, prev_y, dt)   # 실제 이동거리·performing 반영
@@ -488,6 +503,22 @@ class VirtualSimulator(Node):
                     f"[SIM] tb3_{robot.id} 가 task {tid}({t['label']}) 발견 "
                     f"@ t={self._sim_time:.1f}")
 
+    def _deadline_of(self, t):
+        """task 의 절대 마감 sim_time. from_discovery 모드 + 미발견이면 None(마감 시계 안 돎)."""
+        if self.deadline_mode == 'from_discovery':
+            if t['id'] not in self.task_discovered:
+                return None
+            return self.task_discovered[t['id']] + t['deadline_from_discovery']
+        return t['deadline_mission_start']
+
+    def _is_failed(self, tid):
+        """tid 가 이미 마감 초과(failed)인지. sim_time 단조증가라 한번 True 면 계속 True."""
+        t = next((x for x in self.world_tasks if x['id'] == tid), None)
+        if t is None:
+            return False
+        tau = self._deadline_of(t)
+        return tau is not None and self._sim_time > tau
+
     def _task_status_cb(self, msg):
         try:
             d = json.loads(msg.data)
@@ -496,6 +527,11 @@ class VirtualSimulator(Node):
         if d.get('status') == 'done':
             tid = d.get('task_id')
             if tid is not None and tid not in self.task_done:
+                if self._is_failed(tid):   # 마감 초과 task 는 done 으로 못 뒤집음 (failed 영속)
+                    self.get_logger().info(
+                        f"[SIM] task {tid} 마감 초과 → done 무시, failed 유지 "
+                        f"(tb3_{d.get('robot_id')}) @ t={self._sim_time:.1f}")
+                    return
                 self.task_done[tid] = self._sim_time
                 self.get_logger().info(
                     f"[SIM] task {tid} 완료 (tb3_{d.get('robot_id')}) @ t={self._sim_time:.1f}")
@@ -505,12 +541,9 @@ class VirtualSimulator(Node):
         tid = t['id']
         if tid in self.task_done:
             return 'done'
-        if self.deadline_mode == 'from_discovery':
-            if tid not in self.task_discovered:
-                return 'undiscovered'      # 발견 전엔 마감 시계 안 돎
-            tau = self.task_discovered[tid] + t['deadline_from_discovery']
-        else:  # mission_start
-            tau = t['deadline_mission_start']
+        tau = self._deadline_of(t)
+        if tau is None:
+            return 'undiscovered'          # from_discovery + 미발견 — 마감 시계 안 돎
         if self._sim_time > tau:
             return 'failed'
         return 'discovered' if tid in self.task_discovered else 'undiscovered'
