@@ -26,7 +26,8 @@ from multi_explorer.perception.map_merger import MapMerger
 
 
 # 탐사 종료 트리거 임계 — coverage 이 이상 + 전 task done/failed 면 /exploration_done 발행
-COVERAGE_DONE_PCT = 95.0
+COVERAGE_DONE_PCT = 98.0
+SHUTDOWN_DELAY = 8.0       # 종료 발행 후 이 시간(초) 뒤 launch 종료 (로봇 정지·마지막 스냅샷 여유)
 
 
 def _task_color_state(color):
@@ -120,6 +121,7 @@ class VisualizerNode(Node):
         self._exp_start_ns = None
         self._coverage_95_logged = False
         self._exploration_done_sent = False
+        self._shutdown_requested = False   # 탐사 종료 후 True → main 이 spin 종료 → launch shutdown
 
         # 0.5s polling — get_clock().now() 가 0 이면 /clock 미수신.
         self._clock_init_timer = self.create_timer(0.5, self._init_clock_check)
@@ -376,8 +378,8 @@ class VisualizerNode(Node):
         self._coverage_log.append((elapsed, pct))
         self.coverage_pub.publish(Float32(data=float(pct)))   # VLM 입력용 발행
 
-        if pct >= 95.0 and not self._coverage_95_logged:
-            self.get_logger().info(f'[COVERAGE] 95% 도달: {elapsed:.1f}s')
+        if pct >= COVERAGE_DONE_PCT and not self._coverage_95_logged:
+            self.get_logger().info(f'[COVERAGE] {COVERAGE_DONE_PCT:.0f}% 도달: {elapsed:.1f}s')
             self._coverage_95_logged = True
 
         self._check_exploration_done(pct, elapsed)
@@ -390,6 +392,11 @@ class VisualizerNode(Node):
             f.write('elapsed_sec,coverage_pct\n')
             for elapsed, pct in self._coverage_log:
                 f.write(f'{elapsed:.1f},{pct:.2f}\n')
+
+    def _request_shutdown(self):
+        """탐사 종료 후 SHUTDOWN_DELAY 경과 → main 루프가 spin 종료 → launch shutdown."""
+        self.get_logger().info(f'[SHUTDOWN] 탐사 종료 {SHUTDOWN_DELAY:.0f}s 경과 → launch 종료')
+        self._shutdown_requested = True
 
     def _check_exploration_done(self, pct, elapsed):
         """종료 트리거: coverage≥95% AND 전 task done/failed(노랑·회색 0개) → 1회 발행.
@@ -404,6 +411,7 @@ class VisualizerNode(Node):
             return
         self._exploration_done_sent = True
         self.done_pub.publish(Bool(data=True))
+        self.create_timer(SHUTDOWN_DELAY, self._request_shutdown)  # 정리 시간 후 launch 종료
         done = sum(s == 'done' for s in states)
         failed = sum(s == 'failed' for s in states)
         self.get_logger().info(
@@ -472,5 +480,12 @@ class VisualizerNode(Node):
 
 def main(args=None):
     rclpy.init(args=args)
-    rclpy.spin(VisualizerNode())
-    rclpy.shutdown()
+    node = VisualizerNode()
+    try:
+        while rclpy.ok() and not node._shutdown_requested:
+            rclpy.spin_once(node, timeout_sec=0.5)
+    except KeyboardInterrupt:
+        pass
+    node.destroy_node()
+    if rclpy.ok():
+        rclpy.shutdown()

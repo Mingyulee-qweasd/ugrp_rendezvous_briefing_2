@@ -12,7 +12,10 @@ Decentralized 탐색 시스템 launch:
 from launch import LaunchDescription
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
-from launch.actions import IncludeLaunchDescription, TimerAction, DeclareLaunchArgument
+from launch.actions import (IncludeLaunchDescription, TimerAction, DeclareLaunchArgument,
+                            RegisterEventHandler, EmitEvent)
+from launch.event_handlers import OnProcessExit
+from launch.events import Shutdown
 from launch.substitutions import LaunchConfiguration
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from ament_index_python.packages import get_package_share_directory
@@ -181,13 +184,17 @@ def generate_launch_description():
             'run_id': LaunchConfiguration('run_id'),
         }])]))
 
-    # visualizer (PC 모니터링)
-    ld.add_action(TimerAction(period=6.0, actions=[Node(
+    # visualizer (PC 모니터링) — 탐사 종료 시 self-shutdown → 아래 핸들러가 launch 전체 종료
+    viz_node = Node(
         package=PKG, executable='visualizer_node',
         name='visualizer_node', output='screen',
         parameters=[{
             'use_sim_time': True,
             'run_id': LaunchConfiguration('run_id'),
-        }])]))
+        }])
+    ld.add_action(TimerAction(period=6.0, actions=[viz_node]))
+    # visualizer 종료(탐사 완료) → launch 전체 shutdown
+    ld.add_action(RegisterEventHandler(OnProcessExit(
+        target_action=viz_node, on_exit=[EmitEvent(event=Shutdown())])))
 
     return ld
