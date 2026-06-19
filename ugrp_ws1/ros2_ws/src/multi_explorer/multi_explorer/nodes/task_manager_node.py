@@ -215,6 +215,8 @@ class TaskManagerNode(Node):
         for tid, t in self.detected.items():
             if tid in self.done or tid in self.in_progress:   # 완료/수행중 제외
                 continue
+            if self._effective_deadline(t) < now:             # 마감 초과(failed) → 할당 안 함
+                continue
             tasks.append({'id': tid, 'position': tuple(t['position']),
                           'base_duration': t['base_duration'],
                           'deadline': self._effective_deadline(t)})
@@ -233,6 +235,8 @@ class TaskManagerNode(Node):
         tasks = []
         for tid, t in self.detected.items():
             if tid in self.done:
+                continue
+            if self._effective_deadline(t) < now:             # 마감 초과(failed) → VLM 후보 제외
                 continue
             tasks.append({'id': tid, 'position': tuple(t['position']),
                           'base_duration': t['base_duration'],
@@ -291,12 +295,15 @@ class TaskManagerNode(Node):
             # coalition: 한 task 에 N대 배정 정보만 부여. duration(base) 단축 X — 단축은
             # 로봇의 작업량 모델(present 수만큼 빨리 소진)이 처리. heuristic은 resolver 로 N=1.
             counts = {}
+            deadline_by_tid = {t['id']: t['deadline'] for t in tasks}
             for a in assign.values():
                 if isinstance(a, dict) and 'task_id' in a:
                     counts[a['task_id']] = counts.get(a['task_id'], 0) + 1
             for a in assign.values():
                 if isinstance(a, dict) and 'task_id' in a:
                     a['coalition_size'] = counts[a['task_id']]
+                    if a['task_id'] in deadline_by_tid:   # 로봇이 수행 중 마감 초과 판정용(절대 sim_time)
+                        a['deadline'] = deadline_by_tid[a['task_id']]
             for r, a in assign.items():
                 if isinstance(a, dict) and 'task_id' in a:
                     self.in_progress.setdefault(a['task_id'], []).append((r, now))

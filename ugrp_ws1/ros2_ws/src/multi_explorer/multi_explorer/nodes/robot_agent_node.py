@@ -54,6 +54,9 @@ ROBOT_INFLATE_CELLS = 2  # A* 도달성 판정용 장애물 팽창(셀) ≈ 로�
 SPIN_DURATION = 8.0  # cluster_center 도착 후 360° spin 지속 시간 (sec).
                      # angular.z=1.0 rad/s 면 8s ≈ 458° (한 바퀴 + 여유).
 SPIN_ANGULAR_Z = 1.0 # cluster_center 도착 후 spin 각속도 (rad/s).
+ESCAPE_DURATION = 2.0   # STUCK 시 벽 탈출 후진+회전 지속 (sec) — Nav2 recovery 미작동 대비.
+ESCAPE_VX = -0.12       # 탈출 후진 속도 (m/s, vx_min=-0.26 이내).
+ESCAPE_WZ = 0.6         # 탈출 회전 (rad/s) — 방향 틀어 다른 경로 유도.
 
 # Task allocation
 TASK_ARRIVE_DIST = 1.0    # task 도착 판정 거리 (m) — 랑데부 도착 기준과 동일
@@ -159,6 +162,7 @@ class RobotAgentNode(Node):
         self.my_task_id = None
         self.task_position = None
         self.task_duration = 0.0
+        self.task_deadline = None        # 현재 task 절대 마감 sim_time(없으면 None) — 수행 중 초과 시 포기
         self.perform_end_time = None     # PERFORM_TASK 종료 sim time
         self.alloc_seq_seen = -1         # 중복 할당 메시지 무시용
         self._rv_event_seq = 0           # leader 의 /rendezvous_status seq
@@ -238,6 +242,8 @@ class RobotAgentNode(Node):
         self.cmd_vel_pub = self.create_publisher(Twist, f'/{self.ns}/cmd_vel', 10)
         self._current_nav_reason = None  # 마지막 _navigate_to 의 reason 보관
         self._spin_end_time = None       # spin 종료 sim time. None 이면 spin 비활성.
+        self._escape_end_time = None     # 벽 탈출(후진+회전) 종료 sim time. None 이면 비활성.
+        self._escape_then = None         # 탈출 후 행동 ('rendezvous'|'explore'|None).
 
         self.nav_client = ActionClient(self, NavigateToPose, f'/{self.ns}/navigate_to_pose')
 
@@ -346,6 +352,26 @@ class RobotAgentNode(Node):
         op = self.oracle_poses[pid]
         return math.hypot(op[0] - pos[0], op[1] - pos[1]) < TASK_ARRIVE_DIST
 
+    def _abandon_if_expired(self):
+        """이동/수행 중 task 마감(deadline) 초과 시 포기 → released 보고 → EXPLORE. True=포기함."""
+        if self.task_deadline is None:
+            return False
+        now_sec = self.get_clock().now().nanoseconds / 1e9
+        if now_sec <= self.task_deadline:
+            return False
+        rs = String()
+        rs.data = json.dumps({'task_id': self.my_task_id, 'robot_id': int(self.robot_id),
+                              'status': 'released', 'sim_time': now_sec})
+        self.task_status_pub.publish(rs)
+        self.get_logger().info(
+            f'[{self.ns}] [TASK_EXPIRED] task {self.my_task_id} 마감 초과(빨강) → 포기 EXPLORE')
+        self._cancel_goal()
+        self.my_task_id = None
+        self.task_position = None
+        self.task_deadline = None
+        self.state = 'EXPLORE'
+        return True
+
     def _peer_done_cb(self, msg):
         """다른 로봇이 내가 수행 중인 task 를 완료하면 나도 정지(중복 작업 방지)."""
         if self.state != 'PERFORM_TASK':
@@ -425,6 +451,7 @@ class RobotAgentNode(Node):
             self.my_task_id = a['task_id']
             self.task_position = (float(a['position'][0]), float(a['position'][1]))
             self.task_duration = float(a.get('duration', 10.0))
+            self.task_deadline = a.get('deadline')   # 절대 sim_time; 매 할당 갱신(stale 방지)
             asg = data.get('assignment', {})   # 같은 task 받은 다른 로봇 = coalition peers
             self.coalition_peers = [int(k) for k, v in asg.items()
                                     if int(k) != self.robot_id and isinstance(v, dict)
@@ -735,6 +762,8 @@ class RobotAgentNode(Node):
         self.state_pub.publish(String(data=self.state))
         if self._exploration_done or self._battery_dead:   # 종료 신호 또는 배터리 사망 → FSM 중단
             return
+        if self._escape_end_time is not None:   # 벽 탈출 중 — FSM/goal 발사 skip (cmd_vel 은 _spin_tick)
+            return
         self._publish_rv_marker()   # 랑데부 지점 마커 갱신 (rv_target/next_rv_point 없으면 DELETE)
         if self.state == 'INIT_SCAN':
             elapsed = (self.get_clock().now() - self.init_scan_start).nanoseconds / 1e9
@@ -770,6 +799,13 @@ class RobotAgentNode(Node):
                     self.rv_arrived_time = self.get_clock().now()
                     self.get_logger().info(f'[{self.ns}] 랑데뷰 지점 도착 — 통신 대기')
 
+            # 가는 중 Nav2 가 goal abort/reject(navigating=False) + 아직 도착 전 → rv_point 재발사.
+            # EXPLORE 는 _plan(3s)이 재발사하지만 RENDEZVOUS 엔 그 주기가 없어 멈춤 → 여기서 대칭 보강.
+            # blacklist 무시(공유 약속). 재발사 즉시 navigating=True 라 다음 tick 중복 없음.
+            if not self.navigating and not self.rv_arrived and self.rv_target is not None:
+                self.get_logger().info(f'[{self.ns}] [RV_RESEND] 랑데부 경로 끊김 → 재발사')
+                self._navigate_to(self.rv_target, reason='rendezvous')
+
             # ② 전원 만남 + 맵 수집 완료 → 5초 교환 후 K-means + 조기 복귀
             if self.rv_arrived and self.rv_arrived_time is not None:
                 comm_elapsed = (self.get_clock().now() - self.rv_arrived_time).nanoseconds / 1e9
@@ -798,6 +834,8 @@ class RobotAgentNode(Node):
             if self.task_position is None:
                 self.my_task_id = None
                 self.state = 'EXPLORE'
+                return
+            if self._abandon_if_expired():       # 가는 중 마감 초과(빨강) → 포기 EXPLORE
                 return
             dist = math.hypot(self.my_x - self.task_position[0],
                               self.my_y - self.task_position[1])
@@ -839,6 +877,8 @@ class RobotAgentNode(Node):
             # 작업량 모델: present(task 반경 내 로봇 수)만큼 작업 누적. work>=base 면 완료.
             # 먼저 도착 로봇은 즉시 누적(혼자 1배속), peer 합류 시점부터 가속(present↑).
             self._update_my_pose()
+            if self._abandon_if_expired():       # 수행 중 마감 초과(빨강) → 포기 EXPLORE
+                return
             now = self.get_clock().now()
             present = 1 + sum(1 for p in self.coalition_peers
                               if self._peer_near(p, self.task_position))
@@ -887,9 +927,11 @@ class RobotAgentNode(Node):
     def _plan(self):
         if self.state != 'EXPLORE':
             return
-        # spin 중에는 새 goal 발사 X (cmd_vel 충돌 방지). spin 종료되면 자연 통과.
+        # spin/escape 중에는 새 goal 발사 X (cmd_vel 충돌 방지).
         if (self._spin_end_time is not None
                 and self.get_clock().now() < self._spin_end_time):
+            return
+        if self._escape_end_time is not None:
             return
         if self.merged_map is None or self.merged_info is None:
             return
@@ -1007,7 +1049,10 @@ class RobotAgentNode(Node):
             if c_k != (0.0, 0.0):
                 if (not self._is_blacklisted(c_k[0], c_k[1])
                         and math.hypot(self.my_x - c_k[0],
-                                       self.my_y - c_k[1]) > 1.5):
+                                       self.my_y - c_k[1]) > 1.5
+                        and self._has_unknown_near(c_k[0], c_k[1])):
+                    # cluster_center 가 이미 탐사됨(주변 known)이면 skip → (3) 전체 frontier
+                    # = 다른 구역의 미탐사 frontier 로 이동(zone 다 본 로봇이 놀지 않게).
                     target = c_k
                     target_reason = 'cluster'
                     self.get_logger().info(
@@ -1047,6 +1092,26 @@ class RobotAgentNode(Node):
         goal_world = (ox + goal[1] * res, oy + goal[0] * res)
         self._navigate_to(goal_world, reason=target_reason)
 
+    def _has_unknown_near(self, wx, wy, radius_cells=5):
+        """world (wx,wy) 의 merged_map 격자 주변 ±radius_cells 에 unknown(-1) 이 있는지.
+        cluster_center·goal 이 '아직 탐사할 게 남은 곳'인지 판정 — 두 호출부 동일 기준."""
+        if self.merged_map is None or self.merged_info is None:
+            return False
+        res = self.merged_info.resolution
+        ox = self.merged_info.origin.position.x
+        oy = self.merged_info.origin.position.y
+        h, w = self.merged_map.shape
+        gc = int((wx - ox) / res)
+        gr = int((wy - oy) / res)
+        if not (0 <= gr < h and 0 <= gc < w):
+            return False
+        for dr in range(-radius_cells, radius_cells + 1):
+            for dc in range(-radius_cells, radius_cells + 1):
+                nr, nc = gr + dr, gc + dc
+                if 0 <= nr < h and 0 <= nc < w and self.merged_map[nr, nc] == -1:
+                    return True
+        return False
+
     def _check_goal_validity(self):
         if self.merged_map is None or self.current_goal is None:
             return
@@ -1057,35 +1122,31 @@ class RobotAgentNode(Node):
         gx, gy = self.current_goal
         gc = int((gx - ox) / res)
         gr = int((gy - oy) / res)
-        if 0 <= gr < h and 0 <= gc < w:
-            has_unknown = False
-            for dr in range(-5, 6):
-                for dc in range(-5, 6):
-                    nr, nc = gr + dr, gc + dc
-                    if 0 <= nr < h and 0 <= nc < w:
-                        if self.merged_map[nr, nc] == -1:
-                            has_unknown = True
-                            break
-                if has_unknown:
-                    break
-            if not has_unknown:
-                self._cancel_goal()
-                self.get_logger().info(f'[{self.ns}] 목표 이미 탐사됨 → 재계획')
+        if not (0 <= gr < h and 0 <= gc < w):
+            return                              # bounds 밖 — 판정 보류(기존 거동)
+        if not self._has_unknown_near(gx, gy):
+            self._cancel_goal()
+            self.get_logger().info(f'[{self.ns}] 목표 이미 탐사됨 → 재계획')
 
     def _handle_stuck(self):
-        """이동량 기반 stuck 복구. EXPLORE: 막힌 목표를 일시 blacklist 후 다른 목표 재계획.
-        RENDEZVOUS: 공유 약속(rv_point)은 blacklist 안 하고 새 plan 으로 재시도(DWB 오실레이션 해소)."""
+        """이동량 기반 stuck 복구. 벽 탈출(후진+회전, _spin_tick) 후 _after_escape 가
+        EXPLORE 는 막힌 목표 blacklist→재계획, RENDEZVOUS 는 rv_point 재발사."""
         goal = self.current_goal
         self.get_logger().warn(
             f'[{self.ns}] STUCK {STUCK_TIME:.0f}s 무이동 → 복구 (state={self.state}, goal={goal})')
         self._cancel_goal()   # navigating=False, current_goal=None
         if self.state == 'RENDEZVOUS':
-            if self.next_rv_point is not None:
-                self.rv_target = self.next_rv_point
-                self._navigate_to(self.next_rv_point, reason='rendezvous')
+            self._escape_then = 'rendezvous'
         elif goal is not None:
             # 막힌 목표 점을 일시 blacklist (_is_blacklisted 가 반경으로 확장 적용). 다음 _plan 이 다른 곳 선택.
             self.failed_goals[(round(goal[0], 1), round(goal[1], 1))] = _time.time() + BLACKLIST_TTL
+            self._escape_then = 'explore'
+        else:
+            self._escape_then = None
+        # 벽에서 후진+회전으로 떼어낸 뒤(_spin_tick) _after_escape 가 재발사/재계획.
+        self._escape_end_time = self.get_clock().now() + rclpy.duration.Duration(seconds=ESCAPE_DURATION)
+        self.get_logger().info(
+            f'[{self.ns}] [ESCAPE] 후진+회전 {ESCAPE_DURATION:.1f}s 시작 → {self._escape_then}')
 
     # ══════════════════════════════════════════════════════════
     # Nav2 이동
@@ -1199,14 +1260,27 @@ class RobotAgentNode(Node):
         self.state = 'DEAD'
 
     def _spin_tick(self):
-        """cluster_center 도착 후 360° spin — SPIN_DURATION 동안 angular.z 만 publish.
-
-        _spin_end_time 이 None 이면 아무 동작 안 함. 활성 중에는 0.1s 주기로
-        angular.z 명령을 cmd_vel 에 publish. 종료 시점에 한 번 정지 명령 publish.
+        """cmd_vel 시한부 발행 타이머 (0.1s). 우선순위: 벽 탈출(escape) > cluster spin.
+        escape = STUCK 후 후진+회전(Nav2 recovery 대체), spin = cluster 도착 후 360° 회전.
         """
-        if self._exploration_done or self._battery_dead or self._spin_end_time is None:
+        if self._exploration_done or self._battery_dead:
             return
         now = self.get_clock().now()
+        # escape: 벽 탈출 후진+회전 (spin 보다 우선)
+        if self._escape_end_time is not None:
+            if now < self._escape_end_time:
+                msg = Twist()
+                msg.linear.x = ESCAPE_VX
+                msg.angular.z = ESCAPE_WZ
+                self.cmd_vel_pub.publish(msg)
+            else:
+                self.cmd_vel_pub.publish(Twist())   # 정지
+                self._escape_end_time = None
+                self._after_escape()
+            return
+        # spin: cluster_center 도착 후 360°
+        if self._spin_end_time is None:
+            return
         if now < self._spin_end_time:
             msg = Twist()
             msg.angular.z = SPIN_ANGULAR_Z
@@ -1216,6 +1290,15 @@ class RobotAgentNode(Node):
             self.cmd_vel_pub.publish(stop)
             self._spin_end_time = None
             self.get_logger().info(f'[{self.ns}] [CLUSTER_SPIN] 완료')
+
+    def _after_escape(self):
+        """벽 탈출 완료 → 기록된 행동. RENDEZVOUS 면 rv_point 재발사, EXPLORE 는 _plan 이 재계획."""
+        self.get_logger().info(f'[{self.ns}] [ESCAPE] 완료 → {self._escape_then}')
+        if (self._escape_then == 'rendezvous' and self.state == 'RENDEZVOUS'
+                and self.next_rv_point is not None):
+            self.rv_target = self.next_rv_point
+            self._navigate_to(self.next_rv_point, reason='rendezvous')
+        self._escape_then = None
 
     # ══════════════════════════════════════════════════════════
     # 유틸리티
