@@ -1,0 +1,33 @@
+결과 폴더: /ros2_ws/ablation_results/20260619_200611
+=== mode=heuristic seed=42 run_id=heuristic_seed42_20260619_200612 ===
+[heuristic seed=42] 시퀀스 완료 — 620s
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== mode=heuristic seed=7 run_id=heuristic_seed7_20260619_201647 ===
+[heuristic seed=7] 시퀀스 완료 — 620s
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== mode=vlm seed=42 run_id=vlm_seed42_20260619_202721 ===
+[vlm seed=42] timeout(900s) — 미완
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== mode=vlm seed=7 run_id=vlm_seed7_20260619_204236 ===
+[vlm seed=7] 시퀀스 완료 — 440s
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== Ablation 결과 집계 ===
+=== Phase 7 Ablation 요약 ===
+result_dir: /ros2_ws/ablation_results/20260619_200611
+
+mode       runs  makespan  compl%    t98 fb_rate lat_med halluc miss  rv d/t
+----------------------------------------------------------------------------
+heuristic     2     603.7      40  438.6     N/A     N/A      0    0    19/0
+vlm           2     423.6     100  283.6    0.00   14587      0    0    14/0
+          (미완 1/2 run — makespan censored)
+
+per-run: /ros2_ws/ablation_results/20260619_200611/ablation_runs.csv
+주의: J_pw·긴급 first-response 는 task 개별 시각(task_event.csv) 보강 후 추가.

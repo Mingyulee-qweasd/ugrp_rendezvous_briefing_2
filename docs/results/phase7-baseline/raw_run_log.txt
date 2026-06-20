@@ -1,0 +1,102 @@
+결과 폴더: /ros2_ws/ablation_results/20260619_200611
+=== mode=heuristic seed=42 — 이미 완료, skip(재활용) ===
+=== mode=heuristic seed=7 — 이미 완료, skip(재활용) ===
+=== mode=heuristic seed=13 run_id=heuristic_seed13_20260619_205438 ===
+[heuristic seed=13] 시퀀스 완료 — 1200s
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== mode=heuristic seed=99 run_id=heuristic_seed99_20260619_211453 ===
+[heuristic seed=99] 시퀀스 완료 — 650s
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== mode=heuristic seed=31 run_id=heuristic_seed31_20260619_212558 ===
+[heuristic seed=31] 시퀀스 완료 — 620s
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== mode=heuristic seed=5 run_id=heuristic_seed5_20260619_213633 ===
+[heuristic seed=5] 시퀀스 완료 — 620s
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== mode=heuristic seed=88 run_id=heuristic_seed88_20260619_214708 ===
+[heuristic seed=88] 시퀀스 완료 — 620s
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== mode=heuristic seed=17 run_id=heuristic_seed17_20260619_215742 ===
+[heuristic seed=17] 시퀀스 완료 — 520s
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== mode=heuristic seed=73 run_id=heuristic_seed73_20260619_220637 ===
+[heuristic seed=73] 시퀀스 완료 — 620s
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== mode=heuristic seed=60 run_id=heuristic_seed60_20260619_221712 ===
+[heuristic seed=60] timeout(1200s) — 미완
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== mode=vlm seed=42 run_id=vlm_seed42_20260619_223727 ===
+[vlm seed=42] 시퀀스 완료 — 700s
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== mode=vlm seed=7 — 이미 완료, skip(재활용) ===
+=== mode=vlm seed=13 run_id=vlm_seed13_20260619_224922 ===
+[vlm seed=13] 시퀀스 완료 — 470s
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== mode=vlm seed=99 run_id=vlm_seed99_20260619_225727 ===
+[vlm seed=99] 시퀀스 완료 — 610s
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== mode=vlm seed=31 run_id=vlm_seed31_20260619_230752 ===
+[vlm seed=31] 시퀀스 완료 — 510s
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== mode=vlm seed=5 run_id=vlm_seed5_20260619_231637 ===
+[vlm seed=5] 시퀀스 완료 — 460s
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== mode=vlm seed=88 run_id=vlm_seed88_20260619_232432 ===
+[vlm seed=88] timeout(1200s) — 미완
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== mode=vlm seed=17 run_id=vlm_seed17_20260619_234447 ===
+[vlm seed=17] 시퀀스 완료 — 690s
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== mode=vlm seed=73 run_id=vlm_seed73_20260619_235632 ===
+[vlm seed=73] 시퀀스 완료 — 480s
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== mode=vlm seed=60 run_id=vlm_seed60_20260620_000447 ===
+[vlm seed=60] 시퀀스 완료 — 470s
+The daemon has been stopped
+The daemon has been started
+[shutdown] 잔류 노드 수: 0
+=== Ablation 결과 집계 ===
+=== Phase 7 Ablation 요약 ===
+result_dir: /ros2_ws/ablation_results/20260619_200611
+
+mode       runs  makespan  compl%    t98 fb_rate lat_med halluc miss  rv d/t
+----------------------------------------------------------------------------
+heuristic    10     660.3      44  541.4     N/A     N/A      0    0    74/0
+          (미완 1/10 run — makespan censored)
+vlm          10     520.3      82  500.3    0.00   12828      0    0    83/0
+          (미완 1/10 run — makespan censored)
+
+per-run: /ros2_ws/ablation_results/20260619_200611/ablation_runs.csv
+주의: J_pw·긴급 first-response 는 task 개별 시각(task_event.csv) 보강 후 추가.
