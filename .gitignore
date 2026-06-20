@@ -35,3 +35,12 @@ __pycache__/
 
 # 참고: ROS2 빌드 산출물(build/install/log/map_outputs/frames_*)은
 #       ugrp_ws1/.gitignore 가 이미 처리한다.
+
+# === Phase 7 ablation 실험 원본 (대용량 — 컨테이너 보존, docs/results 에 요약만 커밋) ===
+/ugrp_ws1/ros2_ws/ablation_results/
+/ugrp_ws1/ros2_ws/ablation_logs/
+
+# === OMC 도구 상태 / 외부 참조 (repo 미포함) ===
+.omc/
+.claude/
+/ugrp_rendezvous_reference/

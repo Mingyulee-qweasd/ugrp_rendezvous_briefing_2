@@ -51,8 +51,8 @@ robots:                      # 3대, 동질 속도, capability 2개씩 겹침
 #   required_capability ∈ capabilities
 # position 은 자유롭게 바꿔도 됨 — sim 시작 시 free/도달가능 검증해 경고함.
 tasks:
-  - {id: 1, label: task1, position: [-5.84, -3.45], base_duration: 30, deadline_mission_start: 250, deadline_from_discovery: 200, required_capability: A}
+  - {id: 1, label: task1, position: [-5.84, -3.45], base_duration: 30, deadline_mission_start: 300, deadline_from_discovery: 200, required_capability: A}
   - {id: 2, label: task2, position: [ 5.66,  2.45], base_duration: 25, deadline_mission_start: 600, deadline_from_discovery: 400, required_capability: B}
   - {id: 3, label: task3, position: [-4.34,  3.75], base_duration: 20, deadline_mission_start: 400, deadline_from_discovery: 120, required_capability: C}
-  - {id: 4, label: task4, position: [ 7.11, -4.95], base_duration: 15, deadline_mission_start: 350, deadline_from_discovery: 300, required_capability: A}
+  - {id: 4, label: task4, position: [ 7.11, -4.95], base_duration: 15, deadline_mission_start: 450, deadline_from_discovery: 300, required_capability: A}
   - {id: 5, label: task5, position: [ 1.61,  4.90], base_duration: 10, deadline_mission_start: 500, deadline_from_discovery:  90, required_capability: B}

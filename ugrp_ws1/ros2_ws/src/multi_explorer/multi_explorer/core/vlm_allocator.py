@@ -75,6 +75,7 @@ class VLMAllocator:
         self._seq = 0
         self.last_reasons = {}      # 최근 호출의 로봇별 reason (RViz 표시용)
         self.last_fallback = False  # 최근 호출이 fallback 이었는지 (RViz 태그용)
+        self._last_stats = {'hallucinated_task_ids': [], 'n_missing': 0}  # 최근 파싱 계측(ablation)
 
     def configure(self, cfg):
         v = (cfg or {}).get('vlm', {})
@@ -150,7 +151,7 @@ class VLMAllocator:
         self._log(seq, state, prompt, image_b64, raw, parsed, assign,
                   {'model': self.model, 'temperature': self.temperature,
                    'latency_ms': latency_ms, 'fallback_used': False,
-                   'tier': None, 'error': None})
+                   'tier': None, 'error': None, **self._last_stats})
         self._emit(self._summarize(seq, latency_ms, parsed, assign))   # ROS 로그에 VLM 답변
         self.last_reasons = {a.get('robot_id'): (a.get('reason') or '')
                              for a in parsed.get('assignments', []) if isinstance(a, dict)}
@@ -189,6 +190,7 @@ class VLMAllocator:
             return None
         tmap = {t['id']: t for t in tasks}
         out = {}
+        hallucinated = []
         for item in parsed.get('assignments', []):
             if not isinstance(item, dict):
                 continue
@@ -196,6 +198,8 @@ class VLMAllocator:
             if rid not in robots:
                 continue
             tid = item.get('task_id')
+            if item.get('action') != 'EXPLORE' and tid is not None and tid not in tmap:
+                hallucinated.append(tid)   # 존재하지 않는 task_id 생성(환각) — 계측
             if item.get('action') == 'EXPLORE' or tid is None or tid not in tmap:
                 out[rid] = 'EXPLORE'
             else:
@@ -203,8 +207,10 @@ class VLMAllocator:
                 out[rid] = {'task_id': tid,
                             'position': [float(t['position'][0]), float(t['position'][1])],
                             'duration': float(t['base_duration'])}
+        n_missing = sum(1 for r in robots if r not in out)   # 응답 누락(setdefault 전)
         for r in robots:
             out.setdefault(r, 'EXPLORE')   # 응답 누락 로봇 → 탐사(정지 방지)
+        self._last_stats = {'hallucinated_task_ids': hallucinated, 'n_missing': n_missing}
         return out
 
     def _fallback(self, robots, tasks, explore_value, now, seq, tier, error,
