@@ -50,6 +50,9 @@ class TaskManagerNode(Node):
         self.alloc_mode = (self.get_parameter('allocation_mode').get_parameter_value().string_value
                            or self.cfg.get('allocation', {}).get('mode', 'heuristic'))
         self._allow_coalition = bool(self.cfg.get('vlm', {}).get('allow_coalition', True))
+        # heuristic coalition(식12) 활성화 여부 — true 면 allocator 가 한 task 에 N대 배정,
+        # resolver 강등을 우회해 그 배정을 보존한다.
+        self._coalition_enabled = bool(self.cfg.get('coalition', {}).get('enabled', False))
         self.vlm = None
         self._vlm_busy = False
         self._alloc_lock = threading.Lock()   # 발행/in_progress 변경 직렬화(VLM 스레드 vs executor)
@@ -64,6 +67,7 @@ class TaskManagerNode(Node):
         self.detected = {}        # task_id -> task dict (전체 속성 + discovery_time)
         self.done = set()         # 완료된 task_id
         self.in_progress = {}     # task_id -> [(robot_id, 배정 sim_time), ...] — 수행 중(coalition N대 가능)
+        self.task_progress = {}   # task_id -> 누적 작업량(work units) — 식10 release 시 보존, done 시 해제
         self.robot_pos = {}       # rid -> (x, y)  (oracle)
         self.frontier_count = {}  # rid -> int (탐사 가치 proxy)
         self.battery = {}         # rid -> float(%)              (VLM 입력)
@@ -101,7 +105,7 @@ class TaskManagerNode(Node):
         self.create_timer(1.0, self._decision_timer)
         self.get_logger().info(
             f'Task Manager Node 시작 — mode={self.alloc_mode} '
-            f'(deadline={self.deadline_mode}, coalition={self._allow_coalition})')
+            f'(deadline={self.deadline_mode}, coalition={self._coalition_enabled})')
 
     def _now(self):
         return self.get_clock().now().nanoseconds * 1e-9
@@ -156,13 +160,22 @@ class TaskManagerNode(Node):
             self.done.add(tid)
             self.detected.pop(tid, None)
             self.in_progress.pop(tid, None)
-        elif st == 'released':       # 로봇이 task 포기 → 그 로봇 항목만 해제(coalition 잔여 보존)
+            self.task_progress.pop(tid, None)   # 완료 시 진행분 해제
+        elif st == 'released':       # 로봇이 task 포기(budget/deadline) → 그 로봇 항목만 해제
+            wd = float(d.get('work_done', 0.0))   # 진행분 보존(최대값) → 재배정 시 이어받음
+            if wd > 0.0:
+                self.task_progress[tid] = max(self.task_progress.get(tid, 0.0), wd)
             if tid in self.in_progress and rid is not None:
                 self.in_progress[tid] = [(r, ts) for (r, ts) in self.in_progress[tid] if r != rid]
                 if not self.in_progress[tid]:
                     self.in_progress.pop(tid, None)
             else:
                 self.in_progress.pop(tid, None)
+        elif st == 'claimed':        # 발견 시점 단독수행 선점 → in_progress 등록(랑데부 이중배정 차단)
+            if rid is not None and tid not in self.done:
+                lst = self.in_progress.setdefault(tid, [])
+                if not any(r == rid for r, _ in lst):
+                    lst.append((rid, self._now()))
 
     def _rv_status_cb(self, msg):
         try:
@@ -222,7 +235,9 @@ class TaskManagerNode(Node):
                           'deadline': self._effective_deadline(t)})
         explore_value = {r: float(self.frontier_count.get(r, 0)) for r in robots}
         assign = self.allocator.allocate(robots, tasks, explore_value, now=now)
-        self._publish_assignment(assign, robots, now, use_resolver=True, tasks=tasks)
+        # coalition 켜져 있으면 resolver 우회(의도된 N대 배정 보존), 아니면 1:1 안전망 적용.
+        self._publish_assignment(assign, robots, now,
+                                 use_resolver=not self._coalition_enabled, tasks=tasks)
 
     def _gather(self, participants):
         """VLM 입력 스냅샷(executor 스레드). 모인 free 로봇·발견/진행 task·부재 로봇·이미지."""
@@ -302,6 +317,7 @@ class TaskManagerNode(Node):
             for a in assign.values():
                 if isinstance(a, dict) and 'task_id' in a:
                     a['coalition_size'] = counts[a['task_id']]
+                    a['progress'] = self.task_progress.get(a['task_id'], 0.0)  # 식10: 진행분 이어받기
                     if a['task_id'] in deadline_by_tid:   # 로봇이 수행 중 마감 초과 판정용(절대 sim_time)
                         a['deadline'] = deadline_by_tid[a['task_id']]
             for r, a in assign.items():

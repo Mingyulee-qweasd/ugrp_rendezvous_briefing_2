@@ -93,15 +93,20 @@ class RendezvousManager:
         return (rx, ry)
 
     def _snap_to_free(self, wx, wy, map_data, resolution, origin_x, origin_y,
-                      search_radius=20) -> tuple:
+                      search_radius=20, clearance_cells=5) -> tuple:
         """
-        논문: 선정된 point가 occupied or unknown인 경우
-        Moore's Neighborhood 사용 → 주변 셀에서 free 셀을 찾아 보정
+        선정된 point가 occupied/unknown 이거나 벽에 너무 붙으면 주변에서
+        free + 여유(clearance) 있는 셀로 보정.
+
+        free 셀이어도 occupied 에 바짝 붙으면 Nav2 inflation(0.15m)+footprint 때문에
+        로봇이 도달 못 해 RENDEZVOUS STUCK 난다. 따라서 clearance_cells(≈0.25m) 반경 내
+        occupied 가 없는 셀을 우선 고른다. 그런 셀이 없으면 가장 가까운 free 셀로 폴백.
 
         Args:
             wx, wy: 원래 월드 좌표
-            map_data: (h, w) int8 배열
+            map_data: (h, w) int8 배열 (-1 unknown / 0..50 free / >50 occupied)
             search_radius: 탐색 반경 (그리드 셀 수)
+            clearance_cells: 이 반경(셀) 내 occupied 가 없어야 '여유 있는 free'
 
         Returns:
             보정된 (wx, wy) 월드 좌표
@@ -110,29 +115,38 @@ class RendezvousManager:
         col = int((wx - origin_x) / resolution)
         row = int((wy - origin_y) / resolution)
 
-        # 이미 free 셀이면 그대로
-        if 0 <= row < h and 0 <= col < w:
-            if 0 <= map_data[row, col] <= 50:
-                return (wx, wy)
+        def is_free(r, c):
+            return 0 <= r < h and 0 <= c < w and 0 <= map_data[r, c] <= 50
 
-        # Moore's Neighborhood: 나선형으로 free 셀 탐색
-        best_dist = float('inf')
-        best_pos = (wx, wy)
+        def has_clearance(r, c):
+            sub = map_data[max(0, r - clearance_cells):r + clearance_cells + 1,
+                           max(0, c - clearance_cells):c + clearance_cells + 1]
+            return not bool((sub > 50).any())   # 반경 내 occupied(벽) 없음
 
+        # 이미 free + 여유면 그대로
+        if is_free(row, col) and has_clearance(row, col):
+            return (wx, wy)
+
+        # 1차: 가장 가까운 free+여유 셀 / 2차(없으면): 가장 가까운 free 셀
+        best_clear = (float('inf'), None)
+        best_free = (float('inf'), None)
         for dr in range(-search_radius, search_radius + 1):
             for dc in range(-search_radius, search_radius + 1):
                 nr, nc = row + dr, col + dc
-                if not (0 <= nr < h and 0 <= nc < w):
+                if not is_free(nr, nc):
                     continue
-                if 0 <= map_data[nr, nc] <= 50:  # free 셀
-                    dist = math.hypot(dr, dc)
-                    if dist < best_dist:
-                        best_dist = dist
-                        best_pos = (
-                            nc * resolution + origin_x,
-                            nr * resolution + origin_y)
+                dist = math.hypot(dr, dc)
+                pos = (nc * resolution + origin_x, nr * resolution + origin_y)
+                if dist < best_free[0]:
+                    best_free = (dist, pos)
+                if dist < best_clear[0] and has_clearance(nr, nc):
+                    best_clear = (dist, pos)
 
-        return best_pos
+        if best_clear[1] is not None:
+            return best_clear[1]
+        if best_free[1] is not None:
+            return best_free[1]
+        return (wx, wy)
 
     # ── 경로 정책 (빠른 길 vs 안전한 길) ──────────────────────
 
@@ -141,9 +155,7 @@ class RendezvousManager:
         """
         논문 수식: R_φ = min_φ  φ·(p_m + γ·n_unk) + (1-φ)·p_k
 
-        [DEAD CODE 안내]
-        현재 robot_agent_node에서 호출되지 않는다.
-        경로 정책이 필요할 경우를 위한 참조용 구현.
+        사용처: robot_agent_node._plan_rendezvous_route() 가 식(9) 랑데부 경로 선택에 호출한다.
 
         Args:
             p_m: 최단 경로 길이 (unknown 구간 포함)

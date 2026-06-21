@@ -164,6 +164,7 @@ def generate_launch_description():
                 'robot_ns': ns,
                 'num_robots': 3,
                 'kmeans_seed': ParameterValue(LaunchConfiguration('kmeans_seed'), value_type=str),
+                'scenario_config': LaunchConfiguration('scenario_config'),
             }])]))
 
     # coordinator (랑데뷰 타이밍만)

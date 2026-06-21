@@ -18,7 +18,8 @@ _DEFAULTS = {
     'deadline': {'mode': 'mission_start'},
     'cost': {'alpha': 1.5, 'beta': 0.5, 'gamma': 1.0,
              'miss_penalty': 1000.0, 'eps': 1.0},
-    'coalition': {'enabled': False, 'r': 0.5, 'min_duration': 0.5},
+    'coalition': {'enabled': True, 'r': 0.5, 'min_duration': 0.5},
+    'rendezvous': {'gamma': 0.5},   # 식9 위험계수 γ (cost.gamma=탐사가중 과 별개)
     'detection': {'range': 4.0},
     'battery': {'capacity': 100.0, 'drain_per_meter': 1.0, 'drain_task_per_sec': 0.5},
     'allocation': {'mode': 'heuristic'},
@@ -70,7 +71,7 @@ class ScenarioLoader:
 
         Returns 키:
             deadline{mode}, cost{alpha,beta,gamma,miss_penalty,eps},
-            coalition{enabled,r,min_duration}, detection{range},
+            coalition{enabled,r,min_duration}, rendezvous{gamma}, detection{range},
             capabilities[], robots{max_speed,list[{id,capability_set}]},
             tasks[{id,label,position,base_duration,
                    deadline_mission_start,deadline_from_discovery,required_capability}]

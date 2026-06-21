@@ -29,6 +29,7 @@ __pycache__/
 
 # === GCP 서비스계정 키 / 비밀 (절대 커밋 금지) ===
 /aprl-general-*.json
+aprl-general-*.json          # 비앵커 — ugrp_ws1/ 아래에도 생기는 키(도커가 빈 디렉토리로도 생성)
 *-service-account*.json
 *gcp*key*.json
 /secrets/
@@ -39,6 +40,9 @@ __pycache__/
 # === Phase 7 ablation 실험 원본 (대용량 — 컨테이너 보존, docs/results 에 요약만 커밋) ===
 /ugrp_ws1/ros2_ws/ablation_results/
 /ugrp_ws1/ros2_ws/ablation_logs/
+
+# === 데모 런 로그 (런 산출물 — map_outputs 처럼 repo 미포함) ===
+/ugrp_ws1/ros2_ws/demo_logs/
 
 # === OMC 도구 상태 / 외부 참조 (repo 미포함) ===
 .omc/

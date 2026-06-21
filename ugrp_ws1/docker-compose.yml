@@ -1,7 +1,9 @@
+name: ugrp_ren7                 # 다른 클론(ren5·ws_1r 등)과 compose 프로젝트 분리 — 폴더명이 모두 ugrp_ws1라 충돌 방지
+
 services:
   ros2_humble:
     image: tb3_humble:latest
-    container_name: ugrp_dev
+    container_name: ugrp_dev_ren7   # 전역 컨테이너명 충돌 방지 (다른 클론도 container_name: ugrp_dev 사용)
     environment:
       - DISPLAY=${DISPLAY}
       - QT_X11_NO_MITSHM=1

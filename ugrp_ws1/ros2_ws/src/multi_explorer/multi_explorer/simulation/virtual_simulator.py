@@ -164,7 +164,12 @@ class VirtualSimulator(Node):
                                      lambda m, i=i: self._agent_state_cb(m, i), 10)
         self.task_discovered = {}    # task_id -> 팀 최초 발견 sim-time
         self.task_done = {}          # task_id -> 완료 sim-time
-        self._robot_detected = [set() for _ in range(NUM_ROBOTS)]  # 로봇별 발행済
+        self._robot_detected = [set() for _ in range(NUM_ROBOTS)]  # 로봇별 발행済(최초 로그용)
+        # /detected_tasks 는 volatile QoS — 시작 직후(t≈0.1) 발견을 한 번만 쏘면 아직
+        # 구독 연결 전인 task_manager·robot_agent 가 놓친다(시작점 근처 task 영구 유실).
+        # → 발견 후에도 범위 안·미완료인 동안 주기적으로 재발행해 늦은 구독자도 받게 함.
+        self._detect_last_pub = {}   # (robot_id, task_id) -> 마지막 발행 sim-time
+        self.detect_republish_period = 4.0   # 재발행 주기(초)
         self._task_marker_tick = 0
         # GT(시각화·평가 전용). 로봇은 /world_tasks·/task_markers 미구독.
         self.world_tasks_pub = self.create_publisher(String, '/world_tasks', world_qos)
@@ -209,16 +214,12 @@ class VirtualSimulator(Node):
                 np.clip(col, 0, self.grid_w - 1))
 
     def _robot_blocked(self, robot, nx, ny):
-        """새 위치가 다른 로봇과 MIN_ROBOT_SEP 안으로 '가까워지는' 이동이면 True(거부).
-        멀어지는 방향은 항상 허용 → 이미 모여있어도(rendezvous) stuck 안 됨."""
-        for other in self.robots:
-            if other.id == robot.id:
-                continue
-            d_new = math.hypot(nx - other.x, ny - other.y)
-            if d_new < MIN_ROBOT_SEP:
-                d_cur = math.hypot(robot.x - other.x, robot.y - other.y)
-                if d_new < d_cur:   # 더 가까워지며 침범 → 막음 (멀어지는 건 통과)
-                    return True
+        """로봇 간 충돌 없음(항상 통과). 의도적 비활성화 — 이유:
+        로봇은 _lidar(벽 map_grid만 raycast)·Nav2(obstacle_layer=자기 scan)에서 *서로 투명*이라
+        Nav2는 다른 로봇을 피하지 않는다. 그런데 MIN_ROBOT_SEP만 sim 이동에서 로봇을 물리적으로
+        막으면 → Nav2가 '통과하라' 짠 경로를 sim이 막아 STUCK(랑데부 집결·coalition 수렴 상호막힘).
+        이는 일관성 없는 반쪽 조치였다. allocation testbed로서 로봇 간 충돌은 추상화(점 취급);
+        벽 충돌·LiDAR·벽 슬라이딩은 그대로 모델링. → 로봇을 LiDAR·Nav2와 일관되게 서로 ghost로."""
         return False
 
     def update(self):
@@ -244,6 +245,16 @@ class VirtualSimulator(Node):
             if self.map_grid[r, c] == 0 and not self._robot_blocked(robot, nx, ny):
                 robot.x = nx
                 robot.y = ny
+            else:
+                # 벽 슬라이딩: 대각 이동이 막히면 X축/Y축 단독 이동을 시도(벽 따라 미끄러짐).
+                # 점-충돌 hard-stop(스치기만 해도 완전정지) 완화 → 벽·좁은문 옆 STUCK 감소.
+                # 실제 로봇처럼 벽에 비스듬히 닿아도 접선 방향으론 계속 전진.
+                rx, cx = self._w2g(nx, robot.y)
+                ry, cy = self._w2g(robot.x, ny)
+                if self.map_grid[rx, cx] == 0 and not self._robot_blocked(robot, nx, robot.y):
+                    robot.x = nx
+                elif self.map_grid[ry, cy] == 0 and not self._robot_blocked(robot, robot.x, ny):
+                    robot.y = ny
             self._update_battery(robot, prev_x, prev_y, dt)   # 실제 이동거리·performing 반영
             self._lidar(robot)
             self._tf(robot)
@@ -472,7 +483,10 @@ class VirtualSimulator(Node):
             f'/world_tasks publish — {len(self.world_tasks)}개 (GT, 시각화·평가 전용)')
 
     def _validate_task_positions(self):
-        """task 위치가 sim free 셀인지 확인 후 경고 (config 직접 편집 보호용)."""
+        """task 위치가 (1) sim free 셀이고 (2) Nav2 도달 여유(clearance)가 있는지 확인 후 경고.
+        free 여도 벽에 바짝 붙으면 Nav2 inflation(0.15m)+footprint 때문에 중심을 못 보내
+        도달 실패·STUCK 난다 → free 검사만으로는 거짓 안심. config 직접 편집 보호용."""
+        clr = max(1, int(round(0.25 / self.resolution)))   # Nav2 standoff ≈0.25m (셀)
         for t in self.world_tasks:
             wx, wy = t['position']
             r, c = self._w2g(wx, wy)
@@ -480,25 +494,62 @@ class VirtualSimulator(Node):
                 self.get_logger().warn(
                     f"[TASK_CFG] task {t['id']} 위치 ({wx:.2f},{wy:.2f}) 가 free 가 아님 "
                     f"(grid r={r},c={c}) — 로봇이 도달 못 할 수 있음. config 수정 권장.")
+                continue
+            sub = self.map_grid[max(0, r - clr):r + clr + 1, max(0, c - clr):c + clr + 1]
+            nwall = int(sub.sum())
+            if nwall > 0:
+                self.get_logger().warn(
+                    f"[TASK_CFG] task {t['id']} 위치 ({wx:.2f},{wy:.2f}) 가 벽에 0.25m 이내로 붙음 "
+                    f"(반경 내 벽셀 {nwall}개) — Nav2 도달 어려워 STUCK 위험. 더 개방된 free 셀 권장.")
+
+    def _task_visible(self, robot, tx, ty):
+        """로봇 LiDAR 가 task(tx,ty)를 실제로 보는가: 사거리 내 + 벽 미차단(line-of-sight).
+        단순 거리판정과 달리, 로봇과 task 사이에 벽이 있으면(가림) 발견하지 못한다.
+        차단 판정은 GT 벽(map_grid) 기준 — 실제 LiDAR 가 물리 벽에 막히는 것과 동일.
+        LiDAR 는 360°(LIDAR_RAYS)라 방위 사각지대 없음 → 방향 제약 불필요."""
+        dx, dy = tx - robot.x, ty - robot.y
+        dist = math.hypot(dx, dy)
+        rng = min(self.detect_range, LIDAR_RANGE)   # 감지는 LiDAR 사거리를 넘을 수 없음
+        if dist > rng:
+            return False
+        if dist < 1e-6:
+            return True
+        step = max(self.resolution, 0.05)
+        ds = np.arange(step, dist, step)            # 로봇셀·task셀(양끝) 제외, 중간만 검사
+        xs = robot.x + dx * (ds / dist)
+        ys = robot.y + dy * (ds / dist)
+        cols = np.clip(((xs - self.origin_x) / self.resolution).astype(int), 0, self.grid_w - 1)
+        rows = np.clip(((ys - self.origin_y) / self.resolution).astype(int), 0, self.grid_h - 1)
+        return not bool((self.map_grid[rows, cols] == 1).any())   # 중간에 벽 있으면 가림→불가시
 
     def _detect_tasks(self, robot):
-        """로봇이 반경 내 task 를 발견하면 그 로봇의 /detected_tasks 로 1회 발행."""
+        """로봇 LiDAR 가 실제로 보는(사거리 4m + 시야차단 없는) task 를 그 로봇의
+        /detected_tasks 로 발행. volatile QoS 라 늦은 구독자가 놓치지 않도록, 보이는·미완료인
+        동안 detect_republish_period 마다 재발행한다(최초 1회는 [SIM] 로그)."""
         for t in self.world_tasks:
             tid = t['id']
-            if tid in self.task_done or tid in self._robot_detected[robot.id]:
+            if tid in self.task_done:
                 continue
             tx, ty = t['position']
-            if math.hypot(robot.x - tx, robot.y - ty) <= self.detect_range:
-                if tid not in self.task_discovered:
-                    self.task_discovered[tid] = self._sim_time
-                self._robot_detected[robot.id].add(tid)
-                payload = dict(t)
-                payload['robot_id'] = robot.id
-                payload['discovery_time'] = self.task_discovered[tid]
-                payload['sim_time'] = self._sim_time
-                m = String()
-                m.data = json.dumps(payload)
-                self.detected_task_pubs[robot.id].publish(m)
+            if not self._task_visible(robot, tx, ty):   # LiDAR 로 실제 보일 때만 발견
+                continue
+            if tid not in self.task_discovered:
+                self.task_discovered[tid] = self._sim_time
+            key = (robot.id, tid)
+            last = self._detect_last_pub.get(key)
+            if last is not None and self._sim_time - last < self.detect_republish_period:
+                continue
+            self._detect_last_pub[key] = self._sim_time
+            first = tid not in self._robot_detected[robot.id]
+            self._robot_detected[robot.id].add(tid)
+            payload = dict(t)
+            payload['robot_id'] = robot.id
+            payload['discovery_time'] = self.task_discovered[tid]
+            payload['sim_time'] = self._sim_time
+            m = String()
+            m.data = json.dumps(payload)
+            self.detected_task_pubs[robot.id].publish(m)
+            if first:
                 self.get_logger().info(
                     f"[SIM] tb3_{robot.id} 가 task {tid}({t['label']}) 발견 "
                     f"@ t={self._sim_time:.1f}")

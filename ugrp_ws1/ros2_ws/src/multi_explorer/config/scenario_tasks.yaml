@@ -3,27 +3,32 @@
 # (virtual_simulator 와 task_manager_node 가 launch 인자 scenario_config 로 읽음)
 
 deadline:
-  mode: mission_start        # mission_start(절대 sim-time) | from_discovery(발견 후 경과)
+  mode: from_discovery       # mission_start(절대 sim-time) | from_discovery(발견 후 경과)
 
 cost:                        # 합동 할당 목적함수 가중치 (각 항은 후보들 사이에서 [0,1] 정규화 후 사용)
-  alpha: 3.0                 # 급박도(deadline urgency) 가중 — 클수록 급한 task 우선
+  alpha: 8.0                 # 급박도(deadline urgency) 가중 — 클수록 급한 task 우선
   beta: 0.5                  # 완료시간(이동+수행) 가중 — 클수록 가까운/빠른 것 선호
-  gamma: 0.5                 # 탐사 정보이득 가중 — 클수록 탐사 우대(논문 b=5의 정규화판; 너무 크면 task가 안 됨)
+  gamma: 0.1                 # 탐사 정보이득 가중 — 클수록 탐사 우대(너무 크면 task가 안 됨)
   miss_penalty: 1000.0       # 마감 초과(완료 불가) 시 페널티 M → 사실상 배제
   eps: 1.0                   # 급박도 분모 하한(초)
 
-coalition:                   # 한 task에 여러 대 → 수행시간 단축 (지금은 dormant, 1:1)
-  enabled: false             # true 로 켜면 n>1 적용
-  r: 0.5                     # T(n) = base_duration * r^(n-1)  (등비 감소)
+coalition:                   # 한 task에 여러 대 → 수행시간 단축 (식12 coalition)
+  enabled: true              # true 로 켜면 n>1 적용 (heuristic·VLM 공통)
+  r: 0.5                     # T(n) = base_duration * r^(n-1)  (등비 감소) — sim 완료모델과 동일
   min_duration: 0.5          # 수행시간 하한(초)
 
+rendezvous:                  # 랑데부 경로 정책 (식9). cost.gamma(탐사가중)와 별개의 위험계수.
+  gamma: 0.5                 # 미지영역 통과 위험계수 γ∈[0,1]. 0=미지통과 허용, 1=안전경로만
+
 detection:
-  range: 4.0                 # 로봇이 task 를 발견하는 반경(m). sim LIDAR_RANGE 와 동일
+  range: 4.0                 # 감지 사거리(m). 로봇 LiDAR 가 '실제로 보는' task 만 발견 —
+                             # 사거리 4m 이내 + 시야 차단(벽) 없을 때(line-of-sight). LIDAR_RANGE(4.0)와 정합.
 
 battery:                     # 로봇 배터리 모델 (virtual_simulator 가 계산·발행). MVP: 표시·기록만, 거동 무영향
   capacity: 100.0            # 최대 배터리 (%)
-  drain_per_meter: 1.0       # 이동 1m당 소모 (%/m) — 맵 스케일에 맞춰 튜닝([BATTERY] 로그의 이동m 참고)
-  drain_task_per_sec: 0.5    # PERFORM_TASK(정지 수행) 중 초당 추가 소모 (%/s)
+  # 데모(모든 task 완료)에서는 사실상 비제약이 되도록 소모율을 낮춘다(임무 중 사망 방지).
+  drain_per_meter: 0.15      # 이동 1m당 소모 (%/m)
+  drain_task_per_sec: 0.05   # PERFORM_TASK(정지 수행) 중 초당 추가 소모 (%/s)
 
 allocation:
   mode: heuristic            # heuristic(최적화) | vlm(Gemini 호출). launch arg allocation_mode 로 override 가능
@@ -46,13 +51,29 @@ robots:                      # 3대, 동질 속도, capability 2개씩 겹침
     - {id: 2, capability_set: [A, C]}
 
 # task 속성:
-#   position=[x,y](m, free·도달가능)  base_duration<=30(1대 수행시간, 초)
+#   position=[x,y](m, free·도달가능)  base_duration=1대 수행시간(초)
 #   deadline_mission_start=절대 sim-time(초)   deadline_from_discovery=발견 후 경과(초)
-#   required_capability ∈ capabilities
-# position 은 자유롭게 바꿔도 됨 — sim 시작 시 free/도달가능 검증해 경고함.
+#   required_capability ∈ capabilities (※ heuristic baseline 미사용 — cosmetic)
+#
+# === Feasible 베이스라인 (heuristic 으로 전 task 완료 보장이 목표) ===
+# 6 task = solo 3 (1·2·5) + coalition 3 (3·4·6). 로봇 3대(속도 0.26, coalition r=0.5 → 3대=4배속).
+#   solo:      base < from_discovery 창 → 발견 즉시 단독수행(DETECT_SOLO). 우측 개방부(LOS 일찍).
+#   coalition: base > 창 → 단독 불가 → 랑데부서 2~3대 동시배정(식12). 좌/좌상/상(탐사로 발견).
+# [feasibility 설계] 3 coalition 을 3대 클러스터가 "순차" 처리해도 마감 내 들어가게 — 처리순서(=마감
+#   급박도순) task3→task4→task6 으로 갈수록 base·창을 크게(늦게 처리될수록 더 긴 창). 마지막 task6 은
+#   가장 멀리(상단) 둬서 발견도 늦음 → from_discovery 창이 늦게 시작 → 여유 확보.
+#   3대 클러스터 완료시간(=base/4): task3 55s, task4 75s, task6 115s. 순차+이동 합산이 각 창 안.
+# 주의: 이건 "3 coalition+3 robot" 이라 동시발견 시 과포화 위험이 남는 경계 설계 — 런 결과(마감초과)
+#   보고 안 되면 coalition 을 2개로 축소(2 coalition+4 solo)하면 견고히 feasible.
 tasks:
-  - {id: 1, label: task1, position: [-5.84, -3.45], base_duration: 30, deadline_mission_start: 300, deadline_from_discovery: 200, required_capability: A}
-  - {id: 2, label: task2, position: [ 5.66,  2.45], base_duration: 25, deadline_mission_start: 600, deadline_from_discovery: 400, required_capability: B}
-  - {id: 3, label: task3, position: [-4.34,  3.75], base_duration: 20, deadline_mission_start: 400, deadline_from_discovery: 120, required_capability: C}
-  - {id: 4, label: task4, position: [ 7.11, -4.95], base_duration: 15, deadline_mission_start: 450, deadline_from_discovery: 300, required_capability: A}
-  - {id: 5, label: task5, position: [ 1.61,  4.90], base_duration: 10, deadline_mission_start: 500, deadline_from_discovery:  90, required_capability: B}
+  - {id: 1, label: task1, position: [ 4.50,  0.50], base_duration: 12, deadline_mission_start: 600, deadline_from_discovery: 220, required_capability: B}  # solo (우중앙, 즉시발견)
+  - {id: 2, label: task2, position: [ 5.40,  2.40], base_duration: 10, deadline_mission_start: 600, deadline_from_discovery: 220, required_capability: A}  # solo (우상, 즉시발견)
+  - {id: 5, label: task5, position: [ 3.40, -2.40], base_duration: 15, deadline_mission_start: 600, deadline_from_discovery: 220, required_capability: C}  # solo (우하, 즉시발견)
+  # [실측 발견] 3 coalition + 3 robot 은 과포화 → heuristic 6/6 불가. 클러스터가 coalition 을 한 번에
+  # 하나씩만 처리(3대 중 2대 묶이면 나머지 1대는 단독 coalition 불가)하는데, solo+랑데부 지연으로 coalition
+  # 착수가 t~190 → 3개 누적 처리시간이 마감예산 초과. 창 작으면 이른마감 task3 굶고(5/6=A_feas1), 창 키우면
+  # task3 살지만 task4·6 굶음(4/6=A_feas2) — whack-a-mole. 진짜 6/6 은 coalition 2개로 축소 또는 Plan B(동적
+  # 증원). 아래는 최선(5/6) 값. (base>창 → 단독불가→coalition 라우팅)
+  - {id: 3, label: task3, position: [-2.00, -2.80], base_duration: 220, deadline_mission_start: 600, deadline_from_discovery: 200, required_capability: A}  # coalition 좌
+  - {id: 4, label: task4, position: [-4.34,  3.75], base_duration: 300, deadline_mission_start: 600, deadline_from_discovery: 270, required_capability: C}  # coalition 좌상
+  - {id: 6, label: task6, position: [ 1.60,  4.40], base_duration: 460, deadline_mission_start: 600, deadline_from_discovery: 420, required_capability: A}  # coalition 상

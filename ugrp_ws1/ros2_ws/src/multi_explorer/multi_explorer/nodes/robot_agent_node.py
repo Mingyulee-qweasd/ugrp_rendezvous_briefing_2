@@ -27,7 +27,7 @@ from rclpy.node import Node
 from rclpy.action import ActionClient
 from nav_msgs.msg import OccupancyGrid, Path, MapMetaData
 from geometry_msgs.msg import PoseStamped, Twist
-from nav2_msgs.action import NavigateToPose
+from nav2_msgs.action import NavigateToPose, NavigateThroughPoses
 from std_msgs.msg import String, Bool, Float32
 from visualization_msgs.msg import Marker, MarkerArray
 from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy
@@ -36,26 +36,28 @@ from action_msgs.msg import GoalStatus
 
 from multi_explorer.core.exploration_planner import ExplorationPlanner
 from multi_explorer.core.rendezvous_manager import RendezvousManager
+from multi_explorer.core.task_allocator import feasible_alone
 from multi_explorer.perception.frontier_detector import FrontierDetector
 from multi_explorer.perception.map_merger import MapMerger
 from multi_explorer.planning.astar_planner import astar
-from multi_explorer.planning.path_utils import grid_path_to_world
+from multi_explorer.planning.path_utils import grid_path_to_world, path_length
+from multi_explorer.simulation.scenario_loader import ScenarioLoader
 
 COMM_RANGE = 3.0
 PLAN_PERIOD = 3.0
 BLACKLIST_TTL = 30.0
 BLACKLIST_RADIUS = 0.6     # 막힌 목표 주변 이 반경(m) 내 frontier 일시 제외 (TTL 만료 후 재시도).
-RENDEZVOUS_PERIOD = 100.0  # EXPLORE 탐사 지속 시간(초). 경과 시 각 robot 이 자율적으로 RENDEZVOUS 진입.
-TRAVEL_WINDOW = 120.0      # RENDEZVOUS 이동+대기 최대 시간(초). 초과 시 도착한 로봇끼리 정리 후 복귀.
+RENDEZVOUS_PERIOD = 30.0   # EXPLORE 탐사 지속 시간(초). 경과 시 각 robot 이 자율적으로 RENDEZVOUS 진입. (coalition-heavy: 30. 60실험 결과 역효과 — 랑데부 드물면 맵병합·집결 저하로 coverage·coalition 둘 다 악화 → 잦은 랑데부가 더 좋음)
+TRAVEL_WINDOW = 70.0       # RENDEZVOUS 이동+대기 최대 시간(초). 초과 시 도착한 로봇끼리 정리 후 복귀. (coalition-heavy: 120→70)
 MERGE_PERIOD = 2.0
 STUCK_DIST = 0.3     # 이동량 기반 stuck 판정 — 이 거리(m) 미만 이동이
-STUCK_TIME = 15.0    # 이 시간(sim sec) 지속되면 stuck (DWB progress_checker 10s 보다 길게 → DWB 자체 복구 먼저).
+STUCK_TIME = 15.0    # 이 시간(sim sec) 지속되면 stuck (DWB progress_checker 10s 보다 길게 → DWB 자체 복구 먼저). (12 실험: STUCK 2.5배↑·5/5 깨짐 → 15 복귀)
 ROBOT_INFLATE_CELLS = 2  # A* 도달성 판정용 장애물 팽창(셀) ≈ 로봇 반경. 로봇 폭보다 좁은 틈 배제.
 SPIN_DURATION = 8.0  # cluster_center 도착 후 360° spin 지속 시간 (sec).
                      # angular.z=1.0 rad/s 면 8s ≈ 458° (한 바퀴 + 여유).
 SPIN_ANGULAR_Z = 1.0 # cluster_center 도착 후 spin 각속도 (rad/s).
-ESCAPE_DURATION = 2.0   # STUCK 시 벽 탈출 후진+회전 지속 (sec) — Nav2 recovery 미작동 대비.
-ESCAPE_VX = -0.12       # 탈출 후진 속도 (m/s, vx_min=-0.26 이내).
+ESCAPE_DURATION = 4.0   # STUCK 시 벽 탈출 후진+회전 지속 (sec) — Nav2 recovery 미작동 대비. (벽에서 확실히 떼어내려 2→4)
+ESCAPE_VX = -0.18       # 탈출 후진 속도 (m/s, vx_min=-0.26 이내). 후진거리 ≈0.24m→0.72m (-0.12→-0.18).
 ESCAPE_WZ = 0.6         # 탈출 회전 (rad/s) — 방향 틀어 다른 경로 유도.
 
 # Task allocation
@@ -88,6 +90,19 @@ class RobotAgentNode(Node):
         self.num_robots = self.get_parameter('num_robots').value
         self.kmeans_seed = int(self.get_parameter('kmeans_seed').value)
         self.all_ns = [f'tb3_{i}' for i in range(self.num_robots)]
+
+        # 시나리오 config — coalition 완료모델 파라미터(식12 정합) + 랑데부 위험계수 γ(식9).
+        # 파일 없으면 ScenarioLoader 내장 기본값. launch 미전달 시에도 기본 경로로 로드됨.
+        self.declare_parameter('scenario_config',
+                               '/ros2_ws/src/multi_explorer/config/scenario_tasks.yaml')
+        _cfg = ScenarioLoader(
+            self.get_parameter('scenario_config').get_parameter_value().string_value).load()
+        _co = _cfg.get('coalition', {})
+        self.coalition_r = float(_co.get('r', 0.5))        # T(n)=base·r^(n-1) — allocator 예측과 동일
+        self.coalition_min = float(_co.get('min_duration', 0.5))  # 완료시간 하한
+        self._rv_gamma = float(_cfg.get('rendezvous', {}).get('gamma', 0.5))
+        self._max_speed = float(_cfg.get('robots', {}).get('max_speed', 0.26))  # 거리→시간 환산(feasibility)
+        self._deadline_mode = _cfg.get('deadline', {}).get('mode', 'mission_start')  # 발견시점 단독수행 판단용
 
         # ── 상태 ──
         self.state = 'INIT_SCAN'
@@ -122,7 +137,7 @@ class RobotAgentNode(Node):
         self.planner = ExplorationPlanner(num_robots=self.num_robots, seed=self.kmeans_seed)
         self.frontier_detector = FrontierDetector()
         self.merger = MapMerger()
-        self.rv_manager = RendezvousManager()
+        self.rv_manager = RendezvousManager(gamma=self._rv_gamma)
         self.zone_cells = set()
         self.navigating = False
         self.nav_start_time = None   # nav goal 발사 시각 (stuck 은 이동량 기반으로 판정)
@@ -152,8 +167,12 @@ class RobotAgentNode(Node):
         # 다음 랑데부 위치 — 전체 만남 (participants == num_robots) 시점에 leader 가
         # 계산해 cluster_info JSON 의 `next_rv` 로 broadcast. 모든 robot 이 그 시점에
         # 동일 값 보관 → 통신 단절 중에도 같은 점으로 모일 수 있음.
-        # bootstrap: 첫 랑데뷰 목표 = 원점(스폰 군집 위치). 첫 전체 만남서 실제값으로 갱신.
-        self.next_rv_point = (0.0, 0.0)
+        # bootstrap: 첫 랑데뷰 목표 = 스폰 군집 위치. 첫 전체 만남서 실제값으로 갱신.
+        # 주의: 현재 맵(turtlebot3_house2)에선 world (0,0)이 벽 옆이라 도달불가(RENDEZVOUS STUCK).
+        # (0,0)=원점=스폰중심 가정은 다른 맵(e7_1, origin -25,-25) 잔재. 실제 스폰중심
+        # (≈ROBOT_STARTS 평균 (0.25,0.4) — free·여유 확보)을 부트스트랩 목표로 쓴다.
+        self.next_rv_point = (0.25, 0.4)
+        self._rv_stuck_count = 0   # RENDEZVOUS 연속 STUCK 카운터(도달불가 rv점 조기 포기용)
 
         # 맵 교환 관련
         self.in_comm_robots = set()
@@ -167,6 +186,8 @@ class RobotAgentNode(Node):
         self.alloc_seq_seen = -1         # 중복 할당 메시지 무시용
         self._rv_event_seq = 0           # leader 의 /rendezvous_status seq
         self.task_exec_start = None      # EXECUTE_TASK 시작 시각 (예산 측정)
+        self._task_progress0 = 0.0       # 할당/claim 시 이어받는 진행분(work units, budget-abandon 보존)
+        self._coal_log_t = None          # [COALITION] 가시화 로그 throttle
 
         # TF
         self.tf_buffer = Buffer()
@@ -204,6 +225,10 @@ class RobotAgentNode(Node):
             Float32, f'/{self.ns}/battery', self._battery_cb, 10)
         # 협동 완료 감지 — 다른 로봇이 내가 하던 task 를 끝내면 나도 정지
         self.create_subscription(String, '/task_status', self._peer_done_cb, 10)
+        # 발견(sim 발행) — 내가 발견한 task 1건. EXPLORE 중 혼자 마감 내 가능하면 즉시 단독수행
+        # 선점(식10 = 발견 시점 판단). 불가하면 무시 → 랑데부서 식(12) 배정(coalition 가능).
+        self.create_subscription(
+            String, f'/{self.ns}/detected_tasks', self._on_detect_cb, 10)
 
         # GT oracle pose 구독 — 모든 로봇 (자기 포함). frame_id='map'.
         # 통신 단절 framing 적용 대상 아님 (shared_map 만 적용).
@@ -246,6 +271,9 @@ class RobotAgentNode(Node):
         self._escape_then = None         # 탈출 후 행동 ('rendezvous'|'explore'|None).
 
         self.nav_client = ActionClient(self, NavigateToPose, f'/{self.ns}/navigate_to_pose')
+        # 식(9) 선택 경로(p_m/p_k) 추종용 — 단일 goal 대신 웨이포인트 시퀀스 추종.
+        self.nav_poses_client = ActionClient(
+            self, NavigateThroughPoses, f'/{self.ns}/navigate_through_poses')
 
         # ── 타이머 ──
         self.create_timer(0.5, self._tick)
@@ -305,6 +333,7 @@ class RobotAgentNode(Node):
         self.rv_start_time = self.get_clock().now()
         self.rv_arrived = False
         self.rv_arrived_time = None
+        self._rv_stuck_count = 0    # 새 랑데부 시도마다 STUCK 카운터 리셋
         # 진행 중 spin 강제 종료 + 정지 1회 — spin cmd_vel 과 랑데뷰 Nav 동시 발행 충돌 방지.
         if self._spin_end_time is not None:
             self._spin_end_time = None
@@ -321,7 +350,7 @@ class RobotAgentNode(Node):
         if self.next_rv_point is not None:
             self._cancel_goal()
             self.rv_target = self.next_rv_point
-            self._navigate_to(self.next_rv_point, reason='rendezvous')
+            self._navigate_rendezvous_with_policy(self.next_rv_point)
         self.get_logger().info(
             f'[{self.ns}] → RENDEZVOUS (target={self.next_rv_point}, next_trigger=+{period:.0f}s)')
 
@@ -451,6 +480,7 @@ class RobotAgentNode(Node):
             self.my_task_id = a['task_id']
             self.task_position = (float(a['position'][0]), float(a['position'][1]))
             self.task_duration = float(a.get('duration', 10.0))
+            self._task_progress0 = float(a.get('progress', 0.0))  # 식10: 이어받는 진행분(work)
             self.task_deadline = a.get('deadline')   # 절대 sim_time; 매 할당 갱신(stale 방지)
             asg = data.get('assignment', {})   # 같은 task 받은 다른 로봇 = coalition peers
             self.coalition_peers = [int(k) for k, v in asg.items()
@@ -468,6 +498,54 @@ class RobotAgentNode(Node):
             self.my_task_id = None
             if self.state == 'WAIT_ALLOC':   # 할당 대기 중이었으면 이제 탐사로
                 self._to_explore()
+
+    def _on_detect_cb(self, msg):
+        """sim 이 발행한 '내가 발견한 task' 1건 (식10 = 발견 시점 판단).
+        EXPLORE 중이고 혼자 마감 내 수행 가능하면 즉시 단독수행을 선점(claim)한다.
+        불가하면 무시 → 랑데부서 식(12) 배정(coalition 가능)."""
+        if self.state != 'EXPLORE' or self.my_task_id is not None:
+            return
+        try:
+            t = json.loads(msg.data)
+        except Exception:
+            return
+        tid = t.get('id')
+        if tid is None or 'position' not in t or 'base_duration' not in t:
+            return
+        self._update_my_pose()
+        dl = self._effective_deadline(t)
+        if not feasible_alone(self.get_clock().now().nanoseconds / 1e9,
+                              (self.my_x, self.my_y), tuple(t['position']),
+                              float(t['base_duration']), dl, self._max_speed):
+            return   # 혼자 마감 내 불가 → 랑데부로 미룸
+        # self-claim → 단독수행 (기존 EXECUTE_TASK→PERFORM→done 경로 재사용)
+        self.my_task_id = tid
+        self.task_position = (float(t['position'][0]), float(t['position'][1]))
+        self.task_duration = float(t['base_duration'])
+        self.task_deadline = dl
+        self.coalition_peers = []
+        self._task_progress0 = 0.0
+        cs = String()
+        cs.data = json.dumps({'task_id': tid, 'robot_id': int(self.robot_id),
+                              'status': 'claimed',
+                              'sim_time': self.get_clock().now().nanoseconds / 1e9})
+        self.task_status_pub.publish(cs)
+        self._cancel_goal()
+        self.state = 'EXECUTE_TASK'
+        self.task_exec_start = self.get_clock().now()
+        self._navigate_to(self.task_position, reason='task')
+        self.get_logger().info(
+            f'[{self.ns}] [DETECT_SOLO] task {tid} 발견 → 단독수행 가능 → EXECUTE '
+            f'(target=({self.task_position[0]:.2f},{self.task_position[1]:.2f}), 마감={dl})')
+
+    def _effective_deadline(self, t):
+        """발견 payload 의 마감을 절대 sim-time 으로 환산. deadline.mode 따름.
+        None = 마감 시계가 아직 안 돎(=시간 압박 없음 → feasible_alone 이 True 처리)."""
+        if self._deadline_mode == 'from_discovery':
+            dt, dfd = t.get('discovery_time'), t.get('deadline_from_discovery')
+            return None if (dt is None or dfd is None) else float(dt) + float(dfd)
+        dms = t.get('deadline_mission_start')
+        return float(dms) if dms is not None else None
 
     # ══════════════════════════════════════════════════════════
     # 자체 맵 합성 (map_merger.py)
@@ -842,7 +920,7 @@ class RobotAgentNode(Node):
             if dist < TASK_ARRIVE_DIST:
                 self._cancel_goal()
                 self.state = 'PERFORM_TASK'
-                self._task_work = 0.0                    # 즉시 수행 시작 (대기 없음)
+                self._task_work = self._task_progress0   # 진행분 이어받기 (없으면 0; budget-abandon 보존)
                 self._perform_last_t = self.get_clock().now()
                 self.get_logger().info(
                     f'[{self.ns}] [TASK_ARRIVE] task {self.my_task_id} 도착 → PERFORM 시작 '
@@ -884,8 +962,22 @@ class RobotAgentNode(Node):
                               if self._peer_near(p, self.task_position))
             if self._perform_last_t is not None:
                 dt = (now - self._perform_last_t).nanoseconds / 1e9
-                self._task_work += dt * present
+                # geometric coalition 완료모델(식12) — allocator 예측 effective_duration 과 동형:
+                # 완료시간 = base·r^(present-1)  ⟹  작업률 = (1/r)^(present-1). present=1 → 1배속.
+                rate = (1.0 / self.coalition_r) ** (present - 1)
+                # floor: 완료시간 ≥ coalition_min (작업률 상한). base≫min 이라 보통 비활성.
+                if self.coalition_min > 0 and self.task_duration > 0:
+                    rate = min(rate, self.task_duration / self.coalition_min)
+                self._task_work += dt * rate
             self._perform_last_t = now
+            if present > 1:   # coalition 가시화: 혼자면 base, N대면 N배속(geometric 단축)
+                now_s = now.nanoseconds / 1e9
+                if self._coal_log_t is None or now_s - self._coal_log_t >= 10.0:
+                    self._coal_log_t = now_s
+                    self.get_logger().info(
+                        f'[{self.ns}] [COALITION] task {self.my_task_id} present={present} '
+                        f'rate={(1.0 / self.coalition_r) ** (present - 1):.0f}x '
+                        f'work={self._task_work:.0f}/{self.task_duration:.0f}')
             if self._task_work >= self.task_duration:
                 rs = String()
                 rs.data = json.dumps({
@@ -1136,7 +1228,14 @@ class RobotAgentNode(Node):
             f'[{self.ns}] STUCK {STUCK_TIME:.0f}s 무이동 → 복구 (state={self.state}, goal={goal})')
         self._cancel_goal()   # navigating=False, current_goal=None
         if self.state == 'RENDEZVOUS':
-            self._escape_then = 'rendezvous'
+            self._rv_stuck_count += 1
+            if self._rv_stuck_count >= 3:
+                # 도달불가 rv점에 3회 연속 막힘 → 랑데부 포기, 탐사 복귀(TRAVEL_WINDOW 낭비 방지)
+                self.get_logger().warn(
+                    f'[{self.ns}] RENDEZVOUS STUCK {self._rv_stuck_count}회 → 랑데부 포기, EXPLORE 복귀')
+                self._escape_then = 'explore_after_rv'
+            else:
+                self._escape_then = 'rendezvous'
         elif goal is not None:
             # 막힌 목표 점을 일시 blacklist (_is_blacklisted 가 반경으로 확장 적용). 다음 _plan 이 다른 곳 선택.
             self.failed_goals[(round(goal[0], 1), round(goal[1], 1))] = _time.time() + BLACKLIST_TTL
@@ -1151,6 +1250,105 @@ class RobotAgentNode(Node):
     # ══════════════════════════════════════════════════════════
     # Nav2 이동
     # ══════════════════════════════════════════════════════════
+
+    # ── 식(9) 랑데부 위험 경로 정책 (p_m 미지통과 vs p_k 안전) ──
+    def _navigate_rendezvous_with_policy(self, target):
+        """랑데부 이동에 식(9) 적용: merged_map 으로 미지통과 최단(p_m)·안전(p_k) 두 경로를
+        A* 로 구해 select_route_policy 로 선택, 선택 경로를 NavigateThroughPoses 로 추종.
+        맵/경로가 없으면 기존 단일-goal NavigateToPose 로 폴백."""
+        route = self._plan_rendezvous_route(target)
+        if route is None:
+            self._navigate_to(target, reason='rendezvous')
+            return
+        path_world, use_shortest, n_unk, pm_len, pk_len = route
+        self.get_logger().info(
+            f'[{self.ns}] [RV_ROUTE] {"p_m(미지통과)" if use_shortest else "p_k(안전)"} '
+            f'γ={self._rv_gamma} p_m={pm_len:.1f} n_unk={n_unk} p_k={pk_len:.1f}')
+        if not self._navigate_through(path_world, reason='rendezvous'):
+            self._navigate_to(target, reason='rendezvous')
+
+    def _plan_rendezvous_route(self, target):
+        """식(9) 경로 산출. (path_world, use_shortest, n_unk, p_m_len, p_k_len) 또는 None."""
+        if self.merged_map is None or self.merged_info is None:
+            return None
+        m = self.merged_map
+        h, w = m.shape
+        if h * w > 1_000_000:          # 과대 맵 — A* 2회 비용 회피, 단일-goal 폴백
+            return None
+        self._update_my_pose()
+        res = self.merged_info.resolution
+        ox = self.merged_info.origin.position.x
+        oy = self.merged_info.origin.position.y
+
+        def to_grid(wx, wy):
+            c = max(0, min(w - 1, int((wx - ox) / res)))
+            r = max(0, min(h - 1, int((wy - oy) / res)))
+            return (r, c)
+
+        start = to_grid(self.my_x, self.my_y)
+        goal = to_grid(target[0], target[1])
+        if start == goal:
+            return None
+        grid_pm = (m > 50).astype(np.uint8)               # occupied 만 차단 (unknown·free 통행)
+        grid_pk = ((m > 50) | (m < 0)).astype(np.uint8)   # known free 만 통행 (unknown 도 차단)
+        for g in (grid_pm, grid_pk):                       # 시작/목표 셀은 통행 가능 보장
+            g[start] = 0
+            g[goal] = 0
+        path_m = astar(grid_pm, start, goal)
+        path_k = astar(grid_pk, start, goal)
+        if path_m is None and path_k is None:
+            return None
+        pm_world = grid_path_to_world(path_m, res, ox, oy) if path_m else None
+        pk_world = grid_path_to_world(path_k, res, ox, oy) if path_k else None
+        pm_len = path_length(pm_world) if pm_world else float('inf')
+        pk_len = path_length(pk_world) if pk_world else float('inf')
+        n_unk = sum(1 for (r, c) in path_m if m[r, c] == -1) if path_m else 0
+        if path_k is None:                                 # 안전 경로 없음 → 미지통과 강제
+            use_shortest = True
+        elif path_m is None:                               # 단축 경로 없음 → 안전 강제
+            use_shortest = False
+        else:
+            use_shortest = self.rv_manager.select_route_policy(
+                pm_len, float(n_unk), pk_len)['use_shortest']
+        chosen = pm_world if use_shortest else pk_world
+        stride = max(1, int(round(0.4 / res)))             # ~0.4m 간격 웨이포인트로 다운샘플
+        sparse = chosen[::stride]
+        if sparse[-1] != chosen[-1]:
+            sparse.append(chosen[-1])
+        return (sparse, use_shortest, n_unk, pm_len, pk_len)
+
+    def _navigate_through(self, path_world, reason='rendezvous'):
+        """선택 경로(world 좌표)를 NavigateThroughPoses 로 추종. 발사 성공 시 True.
+        nav 상태(navigating·current_goal·_goal_handle·_nav_seq)는 _navigate_to 와 동일
+        규약을 따라 기존 도착/stuck/cancel 콜백과 호환."""
+        if not path_world or len(path_world) < 2:
+            return False
+        if not self.nav_poses_client.wait_for_server(timeout_sec=0.5):
+            return False
+        self._nav_seq += 1
+        seq = self._nav_seq
+        stamp = self.get_clock().now().to_msg()
+        goal = NavigateThroughPoses.Goal()
+        poses = []
+        for (wx, wy) in path_world:
+            ps = PoseStamped()
+            ps.header.frame_id = 'map'
+            ps.header.stamp = stamp
+            ps.pose.position.x = float(wx)
+            ps.pose.position.y = float(wy)
+            ps.pose.orientation.w = 1.0
+            poses.append(ps)
+        goal.poses = poses
+        future = self.nav_poses_client.send_goal_async(goal)
+        future.add_done_callback(lambda f, s=seq: self._goal_response_cb(f, s))
+        self.current_goal = path_world[-1]
+        self.navigating = True
+        self.nav_start_time = self.get_clock().now()
+        self._current_nav_reason = reason
+        self._update_my_pose()
+        self._progress_pos = (self.my_x, self.my_y)
+        self._progress_time = self.get_clock().now()
+        return True
 
     def _navigate_to(self, target, reason='frontier'):
         if not self.nav_client.wait_for_server(timeout_sec=0.5):
@@ -1298,6 +1496,8 @@ class RobotAgentNode(Node):
                 and self.next_rv_point is not None):
             self.rv_target = self.next_rv_point
             self._navigate_to(self.next_rv_point, reason='rendezvous')
+        elif self._escape_then == 'explore_after_rv':
+            self._to_explore()   # 랑데부 반복 STUCK → 탐사 복귀
         self._escape_then = None
 
     # ══════════════════════════════════════════════════════════
