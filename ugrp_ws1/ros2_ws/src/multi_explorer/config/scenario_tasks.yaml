@@ -66,14 +66,16 @@ robots:                      # 3대, 동질 속도, capability 2개씩 겹침
 # 주의: 이건 "3 coalition+3 robot" 이라 동시발견 시 과포화 위험이 남는 경계 설계 — 런 결과(마감초과)
 #   보고 안 되면 coalition 을 2개로 축소(2 coalition+4 solo)하면 견고히 feasible.
 tasks:
-  - {id: 1, label: task1, position: [ 4.50,  0.50], base_duration: 12, deadline_mission_start: 600, deadline_from_discovery: 220, required_capability: B}  # solo (우중앙, 즉시발견)
-  - {id: 2, label: task2, position: [ 5.40,  2.40], base_duration: 10, deadline_mission_start: 600, deadline_from_discovery: 220, required_capability: A}  # solo (우상, 즉시발견)
-  - {id: 5, label: task5, position: [ 3.40, -2.40], base_duration: 15, deadline_mission_start: 600, deadline_from_discovery: 220, required_capability: C}  # solo (우하, 즉시발견)
+  # 좌표 = 새 맵 simple_open(22×16 개방, x[-11,11]·y[-8,8]). 기둥·벽과 ≥2.8m. base/마감은 house2 값 유지
+  # (맵 커져 이동거리↑ → 마감 재튜닝은 STUCK 저감 확인 후 별도). solo=우측 개방, coalition=먼 코너.
+  - {id: 1, label: task1, position: [ 6.00, -1.00], base_duration: 12, deadline_mission_start: 600, deadline_from_discovery: 220, required_capability: B}  # solo (우, 개방)
+  - {id: 2, label: task2, position: [ 8.50,  2.00], base_duration: 10, deadline_mission_start: 600, deadline_from_discovery: 220, required_capability: A}  # solo (우상, 개방)
+  - {id: 5, label: task5, position: [ 3.00, -6.00], base_duration: 15, deadline_mission_start: 600, deadline_from_discovery: 220, required_capability: C}  # solo (우하, 개방)
   # [실측 발견] 3 coalition + 3 robot 은 과포화 → heuristic 6/6 불가. 클러스터가 coalition 을 한 번에
   # 하나씩만 처리(3대 중 2대 묶이면 나머지 1대는 단독 coalition 불가)하는데, solo+랑데부 지연으로 coalition
   # 착수가 t~190 → 3개 누적 처리시간이 마감예산 초과. 창 작으면 이른마감 task3 굶고(5/6=A_feas1), 창 키우면
   # task3 살지만 task4·6 굶음(4/6=A_feas2) — whack-a-mole. 진짜 6/6 은 coalition 2개로 축소 또는 Plan B(동적
   # 증원). 아래는 최선(5/6) 값. (base>창 → 단독불가→coalition 라우팅)
-  - {id: 3, label: task3, position: [-2.00, -2.80], base_duration: 220, deadline_mission_start: 600, deadline_from_discovery: 200, required_capability: A}  # coalition 좌
-  - {id: 4, label: task4, position: [-4.34,  3.75], base_duration: 300, deadline_mission_start: 600, deadline_from_discovery: 270, required_capability: C}  # coalition 좌상
-  - {id: 6, label: task6, position: [ 1.60,  4.40], base_duration: 460, deadline_mission_start: 600, deadline_from_discovery: 420, required_capability: A}  # coalition 상
+  - {id: 3, label: task3, position: [-9.00,  6.00], base_duration: 220, deadline_mission_start: 600, deadline_from_discovery: 200, required_capability: A}  # coalition 좌상 코너
+  - {id: 4, label: task4, position: [-9.00, -5.00], base_duration: 300, deadline_mission_start: 600, deadline_from_discovery: 270, required_capability: C}  # coalition 좌하 코너
+  - {id: 6, label: task6, position: [ 9.00, -6.00], base_duration: 460, deadline_mission_start: 600, deadline_from_discovery: 420, required_capability: A}  # coalition 우하 코너

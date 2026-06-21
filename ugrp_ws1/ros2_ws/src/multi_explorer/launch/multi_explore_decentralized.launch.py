@@ -24,6 +24,7 @@ import os
 PKG    = 'multi_explorer'
 NS     = ['tb3_0', 'tb3_1', 'tb3_2']
 CONFIG = os.path.join(get_package_share_directory(PKG), 'config')
+MAPS_SRC = '/ros2_ws/src/multi_explorer/maps'   # sim 은 소스 maps 디렉토리 사용(DEFAULT_MAP_YAML 과 동일)
 
 # TB3 burger URDF (xacro) — RViz RobotModel(메쉬 "스킨") 용. base_scan 은 virtual_simulator
 # 가 이미 base_footprint→base_scan TF 를 publish 하므로 제거(TF 충돌 방지). 바퀴
@@ -112,6 +113,10 @@ def generate_launch_description():
         'scenario_config',
         default_value=os.path.join(CONFIG, 'scenario_tasks.yaml'),
         description='task allocation 시나리오 파라미터 yaml'))
+    ld.add_action(DeclareLaunchArgument(
+        'map_yaml',
+        default_value=os.path.join(MAPS_SRC, 'simple_open.yaml'),
+        description='virtual_simulator GT 맵 (기본=단순 개방맵; house2 는 turtlebot3_house2.yaml)'))
 
     # ── 시뮬레이터 ──
     ld.add_action(Node(
@@ -120,6 +125,7 @@ def generate_launch_description():
         parameters=[{
             'use_sim_time': False,
             'scenario_config': LaunchConfiguration('scenario_config'),
+            'map_yaml': LaunchConfiguration('map_yaml'),
         }]))
 
     # ── map→odom 정적 변환 × 3 (GT 정렬) ──

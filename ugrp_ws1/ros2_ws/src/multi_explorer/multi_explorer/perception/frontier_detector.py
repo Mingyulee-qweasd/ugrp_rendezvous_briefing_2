@@ -73,21 +73,24 @@ class FrontierDetector:
             cr = int(centroids[i][1])
             cc = int(centroids[i][0])
 
-            # 중심이 맵 범위 내인지
-            if not (0 <= cr < h and 0 <= cc < w):
+            # 1순위: centroid 가 유효 경계 free 셀이면 그대로 사용(불규칙 영역 = house2 등 기존 동작).
+            if (0 <= cr < h and 0 <= cc < w and 0 <= map_data[cr, cc] <= 50
+                    and self._has_adjacent_unknown(cr, cc, map_data, h, w)):
+                centers.append((cr, cc))
                 continue
 
-            # 중심이 free 셀 위에 있지 않으면 가장 가까운 free 셀로 보정
-            if not (0 <= map_data[cr, cc] <= 50):
-                cr, cc = self._snap_to_free(cr, cc, map_data, h, w)
-                if cr is None:
-                    continue
-
-            # free 셀과 인접한 unknown이 있는 진짜 frontier인지 검증
-            if not self._has_adjacent_unknown(cr, cc, map_data, h, w):
+            # 폴백: 개방맵에서 explored 영역이 큰 원형이면 frontier edge 가 하나의 'ring' 클러스터가
+            # 되어 centroid 가 ring 중앙(free·unknown 비인접)으로 떨어진다 → 위 검증 탈락 →
+            # 'Frontier 없음'. 이 경우 centroid 대신 실제 클러스터 픽셀(각각 free·unknown 경계)을
+            # 최대 6개 균등 샘플해 대표 frontier 로 쓴다.
+            pix = np.argwhere(labels == i)
+            if len(pix) == 0:
                 continue
-
-            centers.append((cr, cc))
+            for j in np.linspace(0, len(pix) - 1, min(len(pix), 6)).astype(int):
+                pr, pc = int(pix[j][0]), int(pix[j][1])
+                if (0 <= map_data[pr, pc] <= 50
+                        and self._has_adjacent_unknown(pr, pc, map_data, h, w)):
+                    centers.append((pr, pc))
 
         return centers
 
