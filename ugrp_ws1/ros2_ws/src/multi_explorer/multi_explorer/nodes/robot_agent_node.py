@@ -989,9 +989,9 @@ class RobotAgentNode(Node):
                               if self._peer_near(p, self.task_position))
             if self._perform_last_t is not None:
                 dt = (now - self._perform_last_t).nanoseconds / 1e9
-                # geometric coalition 완료모델(식12) — allocator 예측 effective_duration 과 동형:
-                # 완료시간 = base·r^(present-1)  ⟹  작업률 = (1/r)^(present-1). present=1 → 1배속.
-                rate = (1.0 / self.coalition_r) ** (present - 1)
+                # 선형 coalition 완료모델(논문 식12 Ln/k 정합) — allocator effective_duration(base/n) 과 동형:
+                # present=N → N배속 → 완료시간 base/N. (지수 r^(n-1) 에서 전환 — '몰빵' degeneracy 제거)
+                rate = float(present)
                 # floor: 완료시간 ≥ coalition_min (작업률 상한). base≫min 이라 보통 비활성.
                 if self.coalition_min > 0 and self.task_duration > 0:
                     rate = min(rate, self.task_duration / self.coalition_min)
@@ -1006,13 +1006,13 @@ class RobotAgentNode(Node):
                                       'status': 'progress', 'work': round(self._task_work, 1),
                                       'base': self.task_duration, 'sim_time': now_s})
                 self.task_status_pub.publish(ps)
-            if present > 1:   # coalition 가시화: 혼자면 base, N대면 N배속(geometric 단축)
+            if present > 1:   # coalition 가시화: 혼자면 base, N대면 N배속(선형 단축)
                 now_s = now.nanoseconds / 1e9
                 if self._coal_log_t is None or now_s - self._coal_log_t >= 10.0:
                     self._coal_log_t = now_s
                     self.get_logger().info(
                         f'[{self.ns}] [COALITION] task {self.my_task_id} present={present} '
-                        f'rate={(1.0 / self.coalition_r) ** (present - 1):.0f}x '
+                        f'rate={present}x '
                         f'work={self._task_work:.0f}/{self.task_duration:.0f}')
             if self._task_work >= self.task_duration:
                 rs = String()

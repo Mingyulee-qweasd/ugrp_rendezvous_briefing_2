@@ -1,82 +1,67 @@
 # scenario_tasks.yaml — task allocation 실험 파라미터 (사람이 보고 편집)
-# 이 파일만 고치면 코드 수정/재빌드 없이 task·로봇·가중치·마감모드를 바꿀 수 있다.
 # (virtual_simulator 와 task_manager_node 가 launch 인자 scenario_config 로 읽음)
+# heterogeneity-aware: capability(전원보유) + battery(에너지 feasibility+선호) + 선형 coalition + under-staffed 증원.
 
 deadline:
-  mode: from_discovery       # mission_start(절대 sim-time) | from_discovery(발견 후 경과)
+  mode: from_discovery       # mission_start | from_discovery(발견 후 경과)
 
-cost:                        # 합동 할당 목적함수 가중치 (각 항은 후보들 사이에서 [0,1] 정규화 후 사용)
-  alpha: 8.0                 # 급박도(deadline urgency) 가중 — 클수록 급한 task 우선
-  beta: 0.5                  # 완료시간(이동+수행) 가중 — 클수록 가까운/빠른 것 선호
-  gamma: 0.1                 # 탐사 정보이득 가중 — 클수록 탐사 우대(너무 크면 task가 안 됨)
-  miss_penalty: 1000.0       # 마감 초과(완료 불가) 시 페널티 M → 사실상 배제
+cost:                        # 합동 할당 목적함수 (각 항 후보들 사이서 [0,1] 정규화 후 가중)
+  alpha: 4.0                 # 급박도(urgency) 가중 — 탐사 재균형 위해 8→4
+  beta: 0.5                  # 완료시간(이동+수행) 가중
+  gamma: 0.3                 # 탐사 정보이득 가중 — 재균형 위해 0.1→0.3 (너무 크면 task 안 됨)
+  delta: 0.5                 # 배터리 스트레스 max(E/battery) 가중 — max-min longevity (소프트)
+  miss_penalty: 1000.0       # 마감/능력/에너지 불가 시 페널티 → 사실상 배제
   eps: 1.0                   # 급박도 분모 하한(초)
 
-coalition:                   # 한 task에 여러 대 → 수행시간 단축 (식12 coalition)
-  enabled: true              # true 로 켜면 n>1 적용 (heuristic·VLM 공통)
-  r: 0.5                     # T(n) = base_duration * r^(n-1)  (등비 감소) — sim 완료모델과 동일
-  min_duration: 0.5          # 수행시간 하한(초)
-  reinforcement: true        # Plan B: 끝낸/자유 로봇이 진행 중 at-risk task 로 증원(present↑). coalition.enabled 전제
+coalition:                   # 한 task에 여러 대 → 수행시간 단축
+  enabled: true
+  r: 0.5                     # (선형 전환으로 미사용 — 완료시간 base/n)
+  min_duration: 0.5
+  reinforcement: true        # Plan B + under-staffed-start: 부족인원 starter 배정 후 자유로봇이 탑업
 
-rendezvous:                  # 랑데부 경로 정책 (식9). cost.gamma(탐사가중)와 별개의 위험계수.
-  gamma: 0.5                 # 미지영역 통과 위험계수 γ∈[0,1]. 0=미지통과 허용, 1=안전경로만
+rendezvous:
+  gamma: 0.5                 # 식9 미지통과 위험계수
 
 detection:
-  range: 4.0                 # 감지 사거리(m). 로봇 LiDAR 가 '실제로 보는' task 만 발견 —
-                             # 사거리 4m 이내 + 시야 차단(벽) 없을 때(line-of-sight). LIDAR_RANGE(4.0)와 정합.
+  range: 4.0                 # LiDAR 실감지 사거리(m)
 
-battery:                     # 로봇 배터리 모델 (virtual_simulator 가 계산·발행). MVP: 표시·기록만, 거동 무영향
-  capacity: 100.0            # 최대 배터리 (%)
-  # 데모(모든 task 완료)에서는 사실상 비제약이 되도록 소모율을 낮춘다(임무 중 사망 방지).
-  drain_per_meter: 0.15      # 이동 1m당 소모 (%/m)
-  drain_task_per_sec: 0.05   # PERFORM_TASK(정지 수행) 중 초당 추가 소모 (%/s)
+battery:                     # virtual_simulator 가 계산·발행. allocator 가 feasibility+선호에 사용.
+  capacity: 100.0
+  drain_per_meter: 0.2       # 이동 1m당 소모(%/m) — 0.6은 사망 다발(161m·96%) → 0.2 (생존+binding)
+  drain_task_per_sec: 0.1    # 수행 중 초당 소모(%/s) — 0.2→0.1
 
 allocation:
-  mode: heuristic            # heuristic(최적화) | vlm(Gemini 호출). launch arg allocation_mode 로 override 가능
+  mode: heuristic            # heuristic | vlm. launch arg allocation_mode 로 override
 
-vlm:                         # mode=vlm 일 때만 사용 (Vertex AI Gemini)
-  model: gemini-2.5-flash    # us-central1/global 동작 확인됨 (2.0-flash·1.5 계열은 404)
+vlm:
+  model: gemini-2.5-flash
   location: us-central1
   temperature: 0.1
-  key_path: /secrets/gcp_key.json   # 컨테이너 마운트 경로 (docker-compose volume)
-  allow_coalition: true      # 한 task 다수 로봇 허용(resolver 우회) — 도움/협동
+  key_path: /secrets/gcp_key.json
+  allow_coalition: true
   log_responses: true
 
-capabilities: [A, B, C]      # 추상 역량 종류 (baseline cost 미사용; 후속 필터/VLM 용)
+capabilities: [A, B, C]
 
-robots:                      # 3대, 동질 속도, capability 2개씩 겹침
-  max_speed: 0.26            # m/s — sim ROBOT_SPEED 와 일치, 완료시간(거리/속도) 추정용
+robots:                      # 3대. 분배 {ABC, AB, AC}: r0=만능, r1·r2=전문가(하나씩 결여)
+  max_speed: 0.26
   list:
-    - {id: 0, capability_set: [A, B]}
-    - {id: 1, capability_set: [B, C]}
-    - {id: 2, capability_set: [A, C]}
+    - {id: 0, capability_set: [A, B, C]}   # 만능(generalist) — 모든 task 가능 → contention 지점
+    - {id: 1, capability_set: [A, B]}      # C 없음
+    - {id: 2, capability_set: [A, C]}      # B 없음
 
-# task 속성:
-#   position=[x,y](m, free·도달가능)  base_duration=1대 수행시간(초)
-#   deadline_mission_start=절대 sim-time(초)   deadline_from_discovery=발견 후 경과(초)
-#   required_capability ∈ capabilities (※ heuristic baseline 미사용 — cosmetic)
-#
-# === Feasible 베이스라인 (heuristic 으로 전 task 완료 보장이 목표) ===
-# 6 task = solo 3 (1·2·5) + coalition 3 (3·4·6). 로봇 3대(속도 0.26, coalition r=0.5 → 3대=4배속).
-#   solo:      base < from_discovery 창 → 발견 즉시 단독수행(DETECT_SOLO). 우측 개방부(LOS 일찍).
-#   coalition: base > 창 → 단독 불가 → 랑데부서 2~3대 동시배정(식12). 좌/좌상/상(탐사로 발견).
-# [feasibility 설계] 3 coalition 을 3대 클러스터가 "순차" 처리해도 마감 내 들어가게 — 처리순서(=마감
-#   급박도순) task3→task4→task6 으로 갈수록 base·창을 크게(늦게 처리될수록 더 긴 창). 마지막 task6 은
-#   가장 멀리(상단) 둬서 발견도 늦음 → from_discovery 창이 늦게 시작 → 여유 확보.
-#   3대 클러스터 완료시간(=base/4): task3 55s, task4 75s, task6 115s. 순차+이동 합산이 각 창 안.
-# 주의: 이건 "3 coalition+3 robot" 이라 동시발견 시 과포화 위험이 남는 경계 설계 — 런 결과(마감초과)
-#   보고 안 되면 coalition 을 2개로 축소(2 coalition+4 solo)하면 견고히 feasible.
+# === heterogeneity 시나리오 (capability·battery·선형·under-staffed 증원) ===
+# 능력 분배: A=전원 보유(coalition task → 3대 가능, 능력이 안 막음) / B=r0·r1 / C=r0·r2.
+#   → coalition(3·4·6)=A 로 두어 3대 coalition 가능, solo(1·2·5)=B/C 로 두어 '어느 로봇'을 능력이 제약.
+# 선형 완료: N대 = N배속 → 완료시간 base/N (지수 아님). under-staffed: 부족인원 starter→증원 탑업으로
+#   3-coalition 천장을 6/6 로(greedy 는 근시안적이라 일부 실패 = greedy-trap, VLM 은 foresight 로 회수 목표).
+# base·마감·drain 은 'feasible(증원최적 6/6)-but-greedy-trap(4~5/6)' 으로 런 보고 반복 튜닝(task5).
 tasks:
-  # 좌표 = 새 맵 simple_open(22×16 개방, x[-11,11]·y[-8,8]). 기둥·벽과 ≥2.8m. base/마감은 house2 값 유지
-  # (맵 커져 이동거리↑ → 마감 재튜닝은 STUCK 저감 확인 후 별도). solo=우측 개방, coalition=먼 코너.
-  - {id: 1, label: task1, position: [ 6.00, -1.00], base_duration: 12, deadline_mission_start: 600, deadline_from_discovery: 220, required_capability: B}  # solo (우, 개방)
-  - {id: 2, label: task2, position: [ 8.50,  2.00], base_duration: 10, deadline_mission_start: 600, deadline_from_discovery: 220, required_capability: A}  # solo (우상, 개방)
-  - {id: 5, label: task5, position: [ 3.00, -6.00], base_duration: 15, deadline_mission_start: 600, deadline_from_discovery: 220, required_capability: C}  # solo (우하, 개방)
-  # [실측 발견] 3 coalition + 3 robot 은 과포화 → heuristic 6/6 불가. 클러스터가 coalition 을 한 번에
-  # 하나씩만 처리(3대 중 2대 묶이면 나머지 1대는 단독 coalition 불가)하는데, solo+랑데부 지연으로 coalition
-  # 착수가 t~190 → 3개 누적 처리시간이 마감예산 초과. 창 작으면 이른마감 task3 굶고(5/6=A_feas1), 창 키우면
-  # task3 살지만 task4·6 굶음(4/6=A_feas2) — whack-a-mole. 진짜 6/6 은 coalition 2개로 축소 또는 Plan B(동적
-  # 증원). 아래는 최선(5/6) 값. (base>창 → 단독불가→coalition 라우팅)
-  - {id: 3, label: task3, position: [-9.00,  6.00], base_duration: 220, deadline_mission_start: 600, deadline_from_discovery: 200, required_capability: A}  # coalition 좌상 코너
-  - {id: 4, label: task4, position: [-9.00, -5.00], base_duration: 300, deadline_mission_start: 600, deadline_from_discovery: 270, required_capability: C}  # coalition 좌하 코너
-  - {id: 6, label: task6, position: [ 9.00, -6.00], base_duration: 460, deadline_mission_start: 600, deadline_from_discovery: 420, required_capability: A}  # coalition 우하 코너
+  # solo (우측 개방, 즉시발견). base<창 → DETECT_SOLO 단독수행. required=B/C 로 능력 제약.
+  - {id: 1, label: task1, position: [ 6.00, -1.00], base_duration: 12, deadline_mission_start: 600, deadline_from_discovery: 220, required_capability: B}  # solo (B→r0/r1)
+  - {id: 2, label: task2, position: [ 8.50,  2.00], base_duration: 10, deadline_mission_start: 600, deadline_from_discovery: 220, required_capability: C}  # solo (C→r0/r2)
+  - {id: 5, label: task5, position: [ 3.00, -6.00], base_duration: 15, deadline_mission_start: 600, deadline_from_discovery: 220, required_capability: B}  # solo (B→r0/r1)
+  # coalition (먼 코너, 탐사로 발견). base>창 → 단독불가 → 랑데부 할당. required=A(전원→3대 가능).
+  - {id: 3, label: task3, position: [-9.00,  6.00], base_duration: 220, deadline_mission_start: 600, deadline_from_discovery: 200, required_capability: A}  # coalition 좌상
+  - {id: 4, label: task4, position: [-9.00, -5.00], base_duration: 300, deadline_mission_start: 600, deadline_from_discovery: 270, required_capability: A}  # coalition 좌하
+  - {id: 6, label: task6, position: [ 9.00, -6.00], base_duration: 460, deadline_mission_start: 600, deadline_from_discovery: 420, required_capability: A}  # coalition 우하

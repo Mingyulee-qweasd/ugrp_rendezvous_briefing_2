@@ -42,6 +42,8 @@ class TaskManagerNode(Node):
 
         self.cfg = ScenarioLoader(scen).load()
         self.deadline_mode = self.cfg['deadline']['mode']
+        self.robot_caps = {r['id']: set(r.get('capability_set', []))
+                           for r in self.cfg.get('robots', {}).get('list', [])}  # 능력 (heuristic 필터용)
         self.allocator = TaskAllocator(num_robots=self.num_robots)   # heuristic (폴백 겸용)
         self.allocator.configure(self.cfg)
         self.resolver = ConflictResolver()
@@ -239,9 +241,11 @@ class TaskManagerNode(Node):
                 continue
             tasks.append({'id': tid, 'position': tuple(t['position']),
                           'base_duration': t['base_duration'],
-                          'deadline': self._effective_deadline(t)})
+                          'deadline': self._effective_deadline(t),
+                          'required_capability': t.get('required_capability')})
         explore_value = {r: float(self.frontier_count.get(r, 0)) for r in robots}
-        assign = self.allocator.allocate(robots, tasks, explore_value, now=now)
+        assign = self.allocator.allocate(robots, tasks, explore_value, now=now,
+                                         battery=dict(self.battery), robot_caps=self.robot_caps)
         if self._reinforcement:   # Plan B: EXPLORE 로 빠진 자유 로봇을 at-risk in_progress task 로 증원
             self._apply_reinforcement(assign, robots, now)
         # coalition 켜져 있으면 resolver 우회(의도된 N대 배정 보존), 아니면 1:1 안전망 적용.
@@ -255,7 +259,6 @@ class TaskManagerNode(Node):
                 if not isinstance(a, dict) and rid in robots]
         if not free:
             return
-        r = max(1e-6, self.coalition_r)
         v = max(1e-3, self.allocator.max_speed)
         added = {}   # tid -> 이번 라운드 증원 수(다음 free 판단 반영, in_progress 중복 append 회피)
         for rid in free:
@@ -274,11 +277,11 @@ class TaskManagerNode(Node):
                 n_cur = len(lst) + added.get(tid, 0)
                 if n_cur < 1:
                     continue
-                if now + remaining / ((1.0 / r) ** (n_cur - 1)) <= dl:
+                if now + remaining / n_cur <= dl:             # 선형: 현 n_cur 대 = n_cur 배속
                     continue                                  # ⓐ 여유 있음 → 증원 불필요
                 tx, ty = t['position']
                 travel = float(np.hypot(tx - rx, ty - ry)) / v
-                if now + travel + remaining / ((1.0 / r) ** n_cur) > dl:
+                if now + travel + remaining / (n_cur + 1) > dl:   # 선형: +1 대 = n_cur+1 배속
                     continue                                  # ⓑ 한 대 더 가도 못 살림
                 if best is None or dl < best[0]:              # 가장 급한 task 우선
                     best = (dl, tid, t)

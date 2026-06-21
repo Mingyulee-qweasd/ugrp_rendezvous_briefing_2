@@ -57,6 +57,10 @@ class TaskAllocator:
         self.coalition_enabled = coalition_enabled
         self.coalition_r = coalition_r
         self.coalition_min = coalition_min
+        self.coalition_reinforcement = False   # under-staffed-start (configure 로 설정)
+        self.delta = 0.0          # battery 스트레스 가중 (cost.delta)
+        self.drain_move = 0.0     # battery drain_per_meter (energy feasibility 추정)
+        self.drain_task = 0.0     # battery drain_task_per_sec
         self.tasks = []  # legacy (add_task 용)
 
     def configure(self, cfg: dict):
@@ -67,11 +71,16 @@ class TaskAllocator:
         self.gamma = c.get('gamma', self.gamma)
         self.miss_penalty = c.get('miss_penalty', self.miss_penalty)
         self.eps = c.get('eps', self.eps)
+        self.delta = c.get('delta', self.delta)
         co = cfg.get('coalition', {})
         self.coalition_enabled = co.get('enabled', self.coalition_enabled)
         self.coalition_r = co.get('r', self.coalition_r)
         self.coalition_min = co.get('min_duration', self.coalition_min)
+        self.coalition_reinforcement = co.get('reinforcement', self.coalition_reinforcement)
         self.max_speed = max(1e-3, cfg.get('robots', {}).get('max_speed', self.max_speed))
+        b = cfg.get('battery', {})
+        self.drain_move = b.get('drain_per_meter', self.drain_move)
+        self.drain_task = b.get('drain_task_per_sec', self.drain_task)
 
     # --- legacy 호환 ---
     def add_task(self, task_pos: tuple, priority: float = 1.0):
@@ -80,10 +89,11 @@ class TaskAllocator:
     # --- coalition 수행시간 (dormant: n=1 → base) ---
     def effective_duration(self, base_duration: float, n: int = 1) -> float:
         n = max(1, n)
-        return max(self.coalition_min, base_duration * (self.coalition_r ** (n - 1)))
+        return max(self.coalition_min, base_duration / n)   # 선형: N대=N배 → base/n (논문 식12 Ln/k 정합)
 
     def allocate(self, robots: dict, tasks: list,
-                 explore_value: dict = None, now: float = 0.0) -> dict:
+                 explore_value: dict = None, now: float = 0.0,
+                 battery: dict = None, robot_caps: dict = None) -> dict:
         """
         Args:
             robots: {robot_id: (x, y)}  — 참여(통신) 로봇 위치
@@ -105,6 +115,12 @@ class TaskAllocator:
             explore_value = {r: 0.0 for r in rids}
         tids = [t['id'] for t in tasks]
         tmap = {t['id']: t for t in tasks}
+        batt = battery or {}                    # rid -> 배터리%
+        caps = robot_caps or {}                 # rid -> set(능력)
+        req = {tid: tmap[tid].get('required_capability') for tid in tids}   # task 필요 능력
+
+        def capable(r, tid):   # 전원 보유: 능력 없는 (robot,task) 는 후보서 배제
+            return req[tid] is None or (r in caps and req[tid] in caps[r])
 
         if not tids:  # 발견된 task 없음 → 전원 탐사
             return {r: 'EXPLORE' for r in rids}
@@ -138,10 +154,29 @@ class TaskAllocator:
         def group_eval(tid, group):
             """task tid 에 group(로봇들) 배정 시 (목적값, feasible). N대면 geometric 단축."""
             n = len(group) if self.coalition_enabled else 1
-            eff = self.effective_duration(tmap[tid]['base_duration'], n)
-            comp_time = max(travel[(r, tid)] for r in group) + eff
-            feasible = (now + comp_time) <= tmap[tid]['deadline']
-            val = self.alpha * un[tid] - self.beta * comp_norm(comp_time)
+            comp_time = max(travel[(r, tid)] for r in group) + self.effective_duration(
+                tmap[tid]['base_duration'], n)
+            # under-staffed-start: 증원 ON 이면 feasibility 를 '도달가능 최대 coalition(num_robots)' 기준으로
+            # → 부족 인원 starter 도 commit(증원이 탑업). 단 value 는 현 group 실제 완료시간(comp_time) 기준 →
+            # 부족 인원=낮은 가치 → allocator 는 fuller group 우선, 남는 로봇만 starter (1+1+1 spread 회피).
+            if self.coalition_reinforcement and self.coalition_enabled:
+                comp_feas = (max(travel[(r, tid)] for r in group)
+                             + self.effective_duration(tmap[tid]['base_duration'], self.num_robots))
+            else:
+                comp_feas = comp_time
+            feasible = (now + comp_feas) <= tmap[tid]['deadline']
+            # battery: 로봇 에너지 E = drain_move·거리 + drain_task·수행시간(eff). 거리=travel·max_speed.
+            # 하드: battery < E·1.3(직선↔경로 마진) → infeasible. 소프트: max(E/battery) 벌점(max-min longevity).
+            stress = 0.0
+            if self.delta > 0.0 and batt:
+                eff = self.effective_duration(tmap[tid]['base_duration'], n)
+                for r in group:
+                    e = self.drain_move * travel[(r, tid)] * self.max_speed + self.drain_task * eff
+                    b = batt.get(r, 100.0)
+                    if b < e * 1.3:
+                        feasible = False
+                    stress = max(stress, e / max(b, 1e-6))
+            val = self.alpha * un[tid] - self.beta * comp_norm(comp_time) - self.delta * stress
             if not feasible:
                 val -= self.miss_penalty
             return val, feasible
@@ -153,7 +188,7 @@ class TaskAllocator:
             match = self._greedy_assignment(rids, tids, single_gain, self.coalition_enabled)
         else:
             match = self._best_assignment(rids, tids, group_eval, expl_score,
-                                          self.coalition_enabled)
+                                          self.coalition_enabled, capable=capable)
 
         # --- 출력: feasible 한 그룹만 배정, 나머지 EXPLORE ---
         groups = {}
@@ -174,7 +209,7 @@ class TaskAllocator:
                           'coalition_size': len(groups[tid])}
         return out
 
-    def _best_assignment(self, rids, tids, group_eval, expl_score, allow_coalition):
+    def _best_assignment(self, rids, tids, group_eval, expl_score, allow_coalition, capable=None):
         """Σ value 최대화. coalition 이면 한 task 에 N대 허용(전수). 작은 규모."""
         best = {'val': None, 'match': None}
 
@@ -199,6 +234,8 @@ class TaskAllocator:
             rec(i + 1, used, cur)                           # 탐사 옵션
             for tid in tids:                                # task 옵션
                 if (not allow_coalition) and tid in used:
+                    continue
+                if capable is not None and not capable(r, tid):   # 전원 보유 하드필터
                     continue
                 cur[r] = tid
                 added = False
