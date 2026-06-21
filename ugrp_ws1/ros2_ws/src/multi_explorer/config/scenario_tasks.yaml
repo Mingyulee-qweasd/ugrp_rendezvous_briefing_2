@@ -16,6 +16,7 @@ coalition:                   # 한 task에 여러 대 → 수행시간 단축 (�
   enabled: true              # true 로 켜면 n>1 적용 (heuristic·VLM 공통)
   r: 0.5                     # T(n) = base_duration * r^(n-1)  (등비 감소) — sim 완료모델과 동일
   min_duration: 0.5          # 수행시간 하한(초)
+  reinforcement: true        # Plan B: 끝낸/자유 로봇이 진행 중 at-risk task 로 증원(present↑). coalition.enabled 전제
 
 rendezvous:                  # 랑데부 경로 정책 (식9). cost.gamma(탐사가중)와 별개의 위험계수.
   gamma: 0.5                 # 미지영역 통과 위험계수 γ∈[0,1]. 0=미지통과 허용, 1=안전경로만

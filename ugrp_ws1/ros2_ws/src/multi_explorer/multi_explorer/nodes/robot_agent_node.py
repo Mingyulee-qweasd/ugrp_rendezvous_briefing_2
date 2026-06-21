@@ -47,6 +47,7 @@ COMM_RANGE = 3.0
 PLAN_PERIOD = 3.0
 BLACKLIST_TTL = 30.0
 BLACKLIST_RADIUS = 0.6     # 막힌 목표 주변 이 반경(m) 내 frontier 일시 제외 (TTL 만료 후 재시도).
+FMARKER_REFRESH = 2.0      # 이동 중 frontier 마커 재계산·재발행 주기(s) — peer 병합 stale 제거
 RENDEZVOUS_PERIOD = 30.0   # EXPLORE 탐사 지속 시간(초). 경과 시 각 robot 이 자율적으로 RENDEZVOUS 진입. (coalition-heavy: 30. 60실험 결과 역효과 — 랑데부 드물면 맵병합·집결 저하로 coverage·coalition 둘 다 악화 → 잦은 랑데부가 더 좋음)
 TRAVEL_WINDOW = 70.0       # RENDEZVOUS 이동+대기 최대 시간(초). 초과 시 도착한 로봇끼리 정리 후 복귀. (coalition-heavy: 120→70)
 MERGE_PERIOD = 2.0
@@ -62,6 +63,8 @@ ESCAPE_WZ = 0.6         # 탈출 회전 (rad/s) — 방향 틀어 다른 경로 
 
 # Task allocation
 TASK_ARRIVE_DIST = 1.0    # task 도착 판정 거리 (m) — 랑데부 도착 기준과 동일
+GATHER_RADIUS = 1.5       # [강화] 전원이 rv 좌표 반경 이내 집결해야 완료 판정(m). 서로 최대 2·R=3m=COMM_RANGE
+                          # 라 전 쌍 맵교환 보장. 작을수록 빡빡(crowding↑·집결실패↑). 실패 시 ① TRAVEL_WINDOW 안전판.
 TASK_NAV_TIMEOUT = 60.0   # EXECUTE_TASK 의 nav goal 무응답 시 cancel→재발사 (sim sec)
 TASK_EXEC_BUDGET = 150.0  # EXECUTE_TASK 총 예산 초과 시 task 포기 → EXPLORE (sim sec)
 ALLOC_WAIT = 45.0         # WAIT_ALLOC: 랑데부 후 /task_allocation 대기 상한 (sim sec). VLM latency(~26s)+여유. 초과 시 EXPLORE
@@ -112,6 +115,7 @@ class RobotAgentNode(Node):
         self._wait_alloc_start = None     # WAIT_ALLOC 진입 시각 (할당 대기 타임아웃용)
         self.coalition_peers = []         # 같은 task 받은 다른 로봇 (작업량 모델 present 카운트)
         self._task_work = 0.0             # PERFORM 누적 작업량 (present×dt). base 도달 시 완료
+        self._progress_pub_t = None       # Plan B: 진행분 발행 throttle
         self._perform_last_t = None       # 작업량 누적 마지막 tick 시각
 
         # 자기 로컬맵 (slam_toolbox)
@@ -149,6 +153,7 @@ class RobotAgentNode(Node):
         self.trajectory = []
         self.astar_path = []
         self.current_frontiers = []
+        self._fmarker_t = None            # frontier 마커 재발행 throttle (이동 중 stale 제거)
         # 이동량 기반 stuck 감지 — 마지막으로 STUCK_DIST 이상 이동한 위치/시각(체크포인트).
         self._progress_pos = None
         self._progress_time = None
@@ -474,6 +479,15 @@ class RobotAgentNode(Node):
         #  빠지면(None) 아래 else 가 my_task_id 를 지워 완료보고가 task_id=None 으로
         #  깨지고 sim 이 완료를 기록 못 하는 것을 막는다.)
         if self.state in ('EXECUTE_TASK', 'PERFORM_TASK'):
+            # 수행 중 재배정은 무시하되, 내 task 에 '증원' 로봇이 붙으면 coalition_peers 만
+            # 합집합 갱신(present↑→작업률↑). my_task_id·state·target·진행분 보존. (Plan B)
+            if self.my_task_id is not None:
+                asg = data.get('assignment', {})
+                new_peers = [int(k) for k, v in asg.items()
+                             if int(k) != self.robot_id and isinstance(v, dict)
+                             and v.get('task_id') == self.my_task_id]
+                if new_peers:
+                    self.coalition_peers = sorted(set(self.coalition_peers) | set(new_peers))
             return
         a = data.get('assignment', {}).get(str(self.robot_id))
         if isinstance(a, dict) and 'task_id' in a:
@@ -482,10 +496,16 @@ class RobotAgentNode(Node):
             self.task_duration = float(a.get('duration', 10.0))
             self._task_progress0 = float(a.get('progress', 0.0))  # 식10: 이어받는 진행분(work)
             self.task_deadline = a.get('deadline')   # 절대 sim_time; 매 할당 갱신(stale 방지)
-            asg = data.get('assignment', {})   # 같은 task 받은 다른 로봇 = coalition peers
-            self.coalition_peers = [int(k) for k, v in asg.items()
-                                    if int(k) != self.robot_id and isinstance(v, dict)
-                                    and v.get('task_id') == self.my_task_id]
+            # coalition peers = task 전체 멤버(기존 수행 로봇 + 신규). task_manager 가
+            # coalition_members 로 내려주면(증원 포함) 그걸 쓰고, 없으면 assignment 스캔 폴백.
+            members = a.get('coalition_members')
+            if members is not None:
+                self.coalition_peers = [int(m) for m in members if int(m) != self.robot_id]
+            else:
+                asg = data.get('assignment', {})   # 같은 task 받은 다른 로봇 = coalition peers
+                self.coalition_peers = [int(k) for k, v in asg.items()
+                                        if int(k) != self.robot_id and isinstance(v, dict)
+                                        and v.get('task_id') == self.my_task_id]
             self._cancel_goal()
             self.state = 'EXECUTE_TASK'
             self.task_exec_start = self.get_clock().now()
@@ -884,17 +904,24 @@ class RobotAgentNode(Node):
                 self.get_logger().info(f'[{self.ns}] [RV_RESEND] 랑데부 경로 끊김 → 재발사')
                 self._navigate_to(self.rv_target, reason='rendezvous')
 
-            # ② 전원 만남 + 맵 수집 완료 → 5초 교환 후 K-means + 조기 복귀
-            if self.rv_arrived and self.rv_arrived_time is not None:
+            # ② [강화] 전원이 rv점 GATHER_RADIUS 안에 집결 + 맵 수집 완료 → 5초 후 K-means + 복귀.
+            #    집결(≤1.5m)이면 서로 ≤3m=COMM_RANGE 라 전 쌍 맵교환이 보장됨(rv 갱신 = 완전 정보공유).
+            #    other_positions = GT(oracle) — in_comm 판정과 동일 출처. 미도달 로봇은 ① TRAVEL_WINDOW 가 처리.
+            if self.rv_arrived and self.rv_arrived_time is not None and self.rv_target is not None:
                 comm_elapsed = (self.get_clock().now() - self.rv_arrived_time).nanoseconds / 1e9
-                all_met = len(self.in_comm_robots) >= (self.num_robots - 1)
-                maps_ready = all(r in self.received_maps for r in self.in_comm_robots)
-                if all_met and maps_ready and comm_elapsed > 5.0:
-                    participants = sorted([self.robot_id] + list(self.in_comm_robots))
+                others = [i for i in range(self.num_robots) if i != self.robot_id]
+                all_gathered = all(
+                    self.other_positions.get(i) is not None
+                    and math.hypot(self.other_positions[i][0] - self.rv_target[0],
+                                   self.other_positions[i][1] - self.rv_target[1]) < GATHER_RADIUS
+                    for i in others)
+                maps_ready = all(i in self.received_maps for i in others)   # 전원 맵 수신(전 쌍 교환)
+                if all_gathered and maps_ready and comm_elapsed > 5.0:
+                    participants = list(range(self.num_robots))   # 전원
                     if participants[0] == self.robot_id:
                         self._run_kmeans_and_assign(participants)
                     self.get_logger().info(
-                        f'[{self.ns}] 전원 만남 통신 완료 → WAIT_ALLOC (만남 {len(participants)}대)')
+                        f'[{self.ns}] 전원 rv점 {GATHER_RADIUS:.1f}m 집결 + 맵교환 완료 → WAIT_ALLOC')
                     self._enter_wait_alloc()
                     return
 
@@ -970,6 +997,15 @@ class RobotAgentNode(Node):
                     rate = min(rate, self.task_duration / self.coalition_min)
                 self._task_work += dt * rate
             self._perform_last_t = now
+            # Plan B: 진행분 주기 발행(증원 판단용 remaining; present 무관 항상). task_manager 가 수신.
+            now_s = now.nanoseconds / 1e9
+            if self._progress_pub_t is None or now_s - self._progress_pub_t >= 5.0:
+                self._progress_pub_t = now_s
+                ps = String()
+                ps.data = json.dumps({'task_id': self.my_task_id, 'robot_id': int(self.robot_id),
+                                      'status': 'progress', 'work': round(self._task_work, 1),
+                                      'base': self.task_duration, 'sim_time': now_s})
+                self.task_status_pub.publish(ps)
             if present > 1:   # coalition 가시화: 혼자면 base, N대면 N배속(geometric 단축)
                 now_s = now.nanoseconds / 1e9
                 if self._coal_log_t is None or now_s - self._coal_log_t >= 10.0:
@@ -1016,6 +1052,51 @@ class RobotAgentNode(Node):
     # Frontier 계획 (local_map 기반)
     # ══════════════════════════════════════════════════════════
 
+    def _refresh_frontiers(self):
+        """merged_map 기준 frontier 검출 → zone/margin/blacklist 필터 → 마커 발행 + current_frontiers 갱신.
+        navigating 중에도 호출돼 peer 병합으로 무효화된 frontier 를 즉시 제거(stale 방지). 반환=world_f_filtered."""
+        if self.merged_map is None or self.merged_info is None:
+            return []
+        h, w = self.merged_map.shape
+        grid_frontiers_all = self.frontier_detector.detect(self.merged_map)
+        # zone(K-means 자기영역) 쪽으로 확장 가능한 frontier 우선 — merged_map 기준 unknown 이웃 + zone 멤버.
+        if self.zone_cells:
+            grid_frontiers = []
+            for (r, c) in grid_frontiers_all:
+                for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
+                    nr, nc = r + dr, c + dc
+                    if (0 <= nr < h and 0 <= nc < w and self.merged_map[nr, nc] == -1
+                            and (nr, nc) in self.zone_cells):
+                        grid_frontiers.append((r, c))
+                        break
+            if not grid_frontiers:
+                grid_frontiers = grid_frontiers_all   # zone 안 없으면 전체 fallback
+        else:
+            grid_frontiers = grid_frontiers_all
+        if not grid_frontiers:
+            self.current_frontiers = []
+            self._publish_frontier_markers([])        # stale 마커 제거(DELETEALL)
+            return []
+        res = self.merged_info.resolution
+        ox = self.merged_info.origin.position.x
+        oy = self.merged_info.origin.position.y
+        world_f = self.frontier_detector.to_world(grid_frontiers, res, ox, oy)
+        margin = 1   # 큰 환경의 초기 narrow map 폭에서도 frontier 후보 살리기
+        world_f = [(wx, wy) for (wx, wy) in world_f
+                   if margin <= int((wy - oy) / res) < h - margin
+                   and margin <= int((wx - ox) / res) < w - margin]
+        if not world_f:
+            self.current_frontiers = []
+            self._publish_frontier_markers([])
+            return []
+        world_f_filtered = [(wx, wy) for (wx, wy) in world_f if not self._is_blacklisted(wx, wy)]
+        if not world_f_filtered:
+            self.failed_goals.clear()
+            world_f_filtered = world_f
+        self._publish_frontier_markers(world_f_filtered)
+        self.current_frontiers = world_f_filtered
+        return world_f_filtered
+
     def _plan(self):
         if self.state != 'EXPLORE':
             return
@@ -1030,63 +1111,25 @@ class RobotAgentNode(Node):
         if self.navigating:
             if self.current_goal is not None:
                 self._check_goal_validity()
+            # 이동 중에도 frontier 마커를 throttle 로 갱신(peer 병합 즉시 반영 → stale frontier 제거).
+            # goal 은 바꾸지 않음(시각화·frontier_count 신선도만).
+            if (self._fmarker_t is None or
+                    (self.get_clock().now() - self._fmarker_t).nanoseconds / 1e9 >= FMARKER_REFRESH):
+                self._fmarker_t = self.get_clock().now()
+                self._refresh_frontiers()
             return
 
-        # zone_cells (K-means 할당된 자기 영역) 안의 frontier 만 우선 사용.
-        # [merged 기반] frontier 검출·zone 판정 모두 merged_map(협업 관측 union) 기준.
-        # frontier 의 4-이웃이 (a) bounds 안, (b) merged_map 에서 unknown(==-1),
-        # (c) zone_cells 멤버 — 3가지를 동시에 만족해야 "자기 zone 쪽으로 확장 가능" 으로 본다.
-        # merged_map 은 남이 이미 본 곳을 known 으로 담으므로 중복 frontier 가 자연 배제됨.
-        # K-means 전이거나 자기 zone 안에 해당 frontier 가 없으면 전체로 fallback.
-        h, w = self.merged_map.shape
-        grid_frontiers_all = self.frontier_detector.detect(self.merged_map)
-        if self.zone_cells:
-            grid_frontiers = []
-            for (r, c) in grid_frontiers_all:
-                in_zone = False
-                for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
-                    nr, nc = r + dr, c + dc
-                    if 0 <= nr < h and 0 <= nc < w:
-                        if (self.merged_map[nr, nc] == -1
-                                and (nr, nc) in self.zone_cells):
-                            in_zone = True
-                            break
-                if in_zone:
-                    grid_frontiers.append((r, c))
-            if not grid_frontiers:
-                grid_frontiers = grid_frontiers_all  # fallback
-        else:
-            grid_frontiers = grid_frontiers_all  # K-means 아직 안 됨 — 전체
-
-        if not grid_frontiers:
+        # frontier 검출·zone/margin/blacklist 필터·마커발행을 _refresh_frontiers 로 일원화
+        # (이동 중 갱신과 동일 경로 — stale 방지). goal 선택은 아래서만.
+        world_f_filtered = self._refresh_frontiers()
+        if not world_f_filtered:
             self.get_logger().info(f'[{self.ns}] Frontier 없음')
             return
-
+        h, w = self.merged_map.shape
         res = self.merged_info.resolution
         ox = self.merged_info.origin.position.x
         oy = self.merged_info.origin.position.y
-
-        world_f = self.frontier_detector.to_world(grid_frontiers, res, ox, oy)
-        margin = 1   # 큰 환경의 초기 narrow local_map (10~20셀폭) 에서도 frontier 후보 살리기
-        world_f = [
-            (wx, wy) for (wx, wy) in world_f
-            if margin <= int((wy - oy) / res) < h - margin
-            and margin <= int((wx - ox) / res) < w - margin
-        ]
-        if not world_f:
-            return
-
         active_bl = self._get_active_blacklist()
-        world_f_filtered = [
-            (wx, wy) for (wx, wy) in world_f
-            if not self._is_blacklisted(wx, wy)
-        ]
-        if not world_f_filtered:
-            self.failed_goals.clear()
-            world_f_filtered = world_f
-
-        self._publish_frontier_markers(world_f_filtered)
-        self.current_frontiers = world_f_filtered
 
         robot_dict = {
             'id': self.robot_id, 'x': self.my_x, 'y': self.my_y,

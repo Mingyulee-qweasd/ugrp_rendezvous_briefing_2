@@ -53,6 +53,9 @@ class TaskManagerNode(Node):
         # heuristic coalition(식12) 활성화 여부 — true 면 allocator 가 한 task 에 N대 배정,
         # resolver 강등을 우회해 그 배정을 보존한다.
         self._coalition_enabled = bool(self.cfg.get('coalition', {}).get('enabled', False))
+        # Plan B: 동적 증원(끝낸/자유 로봇이 진행 중 at-risk task 로 합류 → present↑). coalition.enabled 전제.
+        self._reinforcement = bool(self.cfg.get('coalition', {}).get('reinforcement', False))
+        self.coalition_r = float(self.cfg.get('coalition', {}).get('r', 0.5))
         self.vlm = None
         self._vlm_busy = False
         self._alloc_lock = threading.Lock()   # 발행/in_progress 변경 직렬화(VLM 스레드 vs executor)
@@ -68,6 +71,7 @@ class TaskManagerNode(Node):
         self.done = set()         # 완료된 task_id
         self.in_progress = {}     # task_id -> [(robot_id, 배정 sim_time), ...] — 수행 중(coalition N대 가능)
         self.task_progress = {}   # task_id -> 누적 작업량(work units) — 식10 release 시 보존, done 시 해제
+        self.task_work = {}       # task_id -> 최신 진행분(work) — 'progress' 보고로 갱신(증원 remaining 추정)
         self.robot_pos = {}       # rid -> (x, y)  (oracle)
         self.frontier_count = {}  # rid -> int (탐사 가치 proxy)
         self.battery = {}         # rid -> float(%)              (VLM 입력)
@@ -176,6 +180,9 @@ class TaskManagerNode(Node):
                 lst = self.in_progress.setdefault(tid, [])
                 if not any(r == rid for r, _ in lst):
                     lst.append((rid, self._now()))
+        elif st == 'progress':       # Plan B: 수행 중 진행분 보고 → remaining 추정용(증원 판단)
+            if tid not in self.done:
+                self.task_work[tid] = max(self.task_work.get(tid, 0.0), float(d.get('work', 0.0)))
 
     def _rv_status_cb(self, msg):
         try:
@@ -235,9 +242,57 @@ class TaskManagerNode(Node):
                           'deadline': self._effective_deadline(t)})
         explore_value = {r: float(self.frontier_count.get(r, 0)) for r in robots}
         assign = self.allocator.allocate(robots, tasks, explore_value, now=now)
+        if self._reinforcement:   # Plan B: EXPLORE 로 빠진 자유 로봇을 at-risk in_progress task 로 증원
+            self._apply_reinforcement(assign, robots, now)
         # coalition 켜져 있으면 resolver 우회(의도된 N대 배정 보존), 아니면 1:1 안전망 적용.
         self._publish_assignment(assign, robots, now,
                                  use_resolver=not self._coalition_enabled, tasks=tasks)
+
+    def _apply_reinforcement(self, assign, robots, now):
+        """EXPLORE 로 빠진 자유 로봇을 at-risk in_progress task 로 재배정(동적 증원, Plan B).
+        조건 ⓐ 현 인원으론 마감 미달, ⓑ 이 로봇 추가 시 구제·도착 가능. 가장 급한 것부터 greedy."""
+        free = [rid for rid, a in assign.items()
+                if not isinstance(a, dict) and rid in robots]
+        if not free:
+            return
+        r = max(1e-6, self.coalition_r)
+        v = max(1e-3, self.allocator.max_speed)
+        added = {}   # tid -> 이번 라운드 증원 수(다음 free 판단 반영, in_progress 중복 append 회피)
+        for rid in free:
+            rx, ry = robots[rid]
+            best = None
+            for tid, lst in self.in_progress.items():
+                t = self.detected.get(tid)
+                if t is None or tid in self.done:
+                    continue
+                dl = self._effective_deadline(t)
+                if dl is None or dl < now:
+                    continue
+                remaining = float(t['base_duration']) - self.task_work.get(tid, 0.0)
+                if remaining <= 0.0:
+                    continue
+                n_cur = len(lst) + added.get(tid, 0)
+                if n_cur < 1:
+                    continue
+                if now + remaining / ((1.0 / r) ** (n_cur - 1)) <= dl:
+                    continue                                  # ⓐ 여유 있음 → 증원 불필요
+                tx, ty = t['position']
+                travel = float(np.hypot(tx - rx, ty - ry)) / v
+                if now + travel + remaining / ((1.0 / r) ** n_cur) > dl:
+                    continue                                  # ⓑ 한 대 더 가도 못 살림
+                if best is None or dl < best[0]:              # 가장 급한 task 우선
+                    best = (dl, tid, t)
+            if best is not None:
+                _, tid, t = best
+                assign[rid] = {'task_id': tid,
+                               'position': [float(t['position'][0]), float(t['position'][1])],
+                               'duration': float(t['base_duration']),
+                               'deadline': self._effective_deadline(t)}
+                added[tid] = added.get(tid, 0) + 1
+                self.get_logger().info(
+                    f'[REINFORCE] robot {rid} → in_progress task {tid} '
+                    f'(n {len(self.in_progress.get(tid, []))}→{len(self.in_progress.get(tid, [])) + added[tid]}, '
+                    f'remaining={float(t["base_duration"]) - self.task_work.get(tid, 0.0):.0f})')
 
     def _gather(self, participants):
         """VLM 입력 스냅샷(executor 스레드). 모인 free 로봇·발견/진행 task·부재 로봇·이미지."""
@@ -309,14 +364,21 @@ class TaskManagerNode(Node):
                 assign = self.resolver.resolve(assign, robots)
             # coalition: 한 task 에 N대 배정 정보만 부여. duration(base) 단축 X — 단축은
             # 로봇의 작업량 모델(present 수만큼 빨리 소진)이 처리. heuristic은 resolver 로 N=1.
-            counts = {}
             deadline_by_tid = {t['id']: t['deadline'] for t in tasks}
+            # task 별 멤버 = 기존 in_progress 로봇 + 이번 신규 배정(증원 포함). present 대칭·N 산정. (Plan B)
+            new_by_tid = {}
+            for r, a in assign.items():
+                if isinstance(a, dict) and 'task_id' in a:
+                    new_by_tid.setdefault(a['task_id'], []).append(r)
+            members_by_tid = {}
+            for tid, newly in new_by_tid.items():
+                existing = [r for (r, _) in self.in_progress.get(tid, [])]
+                members_by_tid[tid] = sorted(set(existing) | set(newly))
             for a in assign.values():
                 if isinstance(a, dict) and 'task_id' in a:
-                    counts[a['task_id']] = counts.get(a['task_id'], 0) + 1
-            for a in assign.values():
-                if isinstance(a, dict) and 'task_id' in a:
-                    a['coalition_size'] = counts[a['task_id']]
+                    mem = members_by_tid[a['task_id']]
+                    a['coalition_size'] = len(mem)
+                    a['coalition_members'] = mem      # 증원 present 대칭(원↔증원 상호 인식)
                     a['progress'] = self.task_progress.get(a['task_id'], 0.0)  # 식10: 진행분 이어받기
                     if a['task_id'] in deadline_by_tid:   # 로봇이 수행 중 마감 초과 판정용(절대 sim_time)
                         a['deadline'] = deadline_by_tid[a['task_id']]
