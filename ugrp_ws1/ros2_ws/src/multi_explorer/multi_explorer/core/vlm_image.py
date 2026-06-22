@@ -14,7 +14,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 # robot_agent_node.py:64 ROBOT_COLORS(0~1)를 0~255로 미러 — 그 모듈(rclpy 무거움) import 회피용 로컬 복사.
-ROBOT_COLORS = [(229, 25, 25), (25, 204, 51), (51, 102, 255)]  # tb3_0 빨강 / 1 초록 / 2 파랑
+ROBOT_COLORS = [(229, 25, 25), (25, 204, 51), (51, 102, 255), (153, 51, 204)]  # tb3_0 빨강 / 1 초록 / 2 파랑 / 3 보라
 TASK_COLOR = (255, 140, 0)   # 주황
 RV_COLOR = (255, 0, 255)     # 자홍
 TEXT_COLOR = (0, 0, 0)

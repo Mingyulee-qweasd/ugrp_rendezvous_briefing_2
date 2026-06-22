@@ -45,8 +45,8 @@ def _task_color_state(color):
         return 'discovered'
     return 'undiscovered'
 
-NUM_ROBOTS = 3
-ROBOT_NS = ['tb3_0', 'tb3_1', 'tb3_2']
+NUM_ROBOTS = 4
+ROBOT_NS = ['tb3_0', 'tb3_1', 'tb3_2', 'tb3_3']
 SAVE_ROOT = '/ros2_ws/map_outputs'  # base. 실제 저장은 run 별 하위 폴더.
 
 

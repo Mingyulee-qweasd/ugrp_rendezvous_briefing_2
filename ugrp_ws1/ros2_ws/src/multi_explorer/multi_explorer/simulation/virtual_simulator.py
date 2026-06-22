@@ -38,11 +38,11 @@ ROBOT_SPEED = 0.26
 LIDAR_RANGE = 4.0
 LIDAR_RAYS = 360
 UPDATE_HZ = 20.0
-NUM_ROBOTS = 3
-ROBOT_NS = ['tb3_0', 'tb3_1', 'tb3_2']
+NUM_ROBOTS = 4
+ROBOT_NS = ['tb3_0', 'tb3_1', 'tb3_2', 'tb3_3']
 # PGM grid 중심이 world (0, 0) 이 되도록 e7_1.yaml origin 을 (-25,-25) 로 세팅함.
-# robot 시작은 그 중심 근처 free 영역 (PGM grid 500,500 = world 0,0). 셋 다 COMM_RANGE(3m) 안.
-ROBOT_STARTS = [(-0.05, 0.4), (0.55, 0.4), (0.25, 0.4)]
+# robot 시작은 그 중심 근처 free 영역 (PGM grid 500,500 = world 0,0). 모두 COMM_RANGE(3m) 안.
+ROBOT_STARTS = [(-0.05, 0.4), (0.55, 0.4), (0.25, 0.4), (0.85, 0.4)]
 MIN_ROBOT_SEP = 0.25   # 로봇 중심 간 최소 거리(m) — 서로 통과/병합 방지. TASK_ARRIVE_DIST(1.0)
                        # 보다 작아 rendezvous·coalition(가까이 모임)은 안 깨진다.
 

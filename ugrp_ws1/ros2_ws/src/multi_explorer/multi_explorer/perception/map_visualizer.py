@@ -15,8 +15,8 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 from matplotlib.lines import Line2D
 
-COLORS = ['red', 'blue', 'green']
-ZONE_COLORS = [(220, 150, 150), (150, 150, 220), (150, 220, 150)]
+COLORS = ['red', 'blue', 'green', 'purple']
+ZONE_COLORS = [(220, 150, 150), (150, 150, 220), (150, 220, 150), (200, 160, 220)]
 
 
 class MapRenderer:
@@ -315,8 +315,18 @@ class MapRenderer:
         robot_positions = robot_positions or [(0, 0)] * self.num_robots
         robot_frontiers = robot_frontiers or [[] for _ in range(self.num_robots)]
 
-        fig, axes = plt.subplots(2, 2, figsize=(20, 20))
-        panel_positions = [(0, 0), (0, 1), (1, 0)]
+        # 패널 = 로봇 n개 + 전체 합성맵 1개. num_robots 에 맞춰 그리드 동적 계산
+        # (n=3 → 2×2 로 기존 레이아웃 보존; n=4 → 2×3, 남는 칸은 숨김).
+        n_panel = self.num_robots + 1
+        ncols = int(np.ceil(np.sqrt(n_panel)))
+        nrows = int(np.ceil(n_panel / ncols))
+        fig, axes = plt.subplots(nrows, ncols, figsize=(10 * ncols, 10 * nrows))
+        axes = np.atleast_2d(axes).reshape(nrows, ncols)
+        panel_positions = [divmod(i, ncols) for i in range(self.num_robots)]
+        global_pos = divmod(self.num_robots, ncols)
+        for idx in range(n_panel, nrows * ncols):       # 남는 칸 숨김
+            gr, gc = divmod(idx, ncols)
+            axes[gr][gc].axis('off')
 
         # ── 각 로봇의 merged_map ──
         for i in range(self.num_robots):
@@ -401,8 +411,8 @@ class MapRenderer:
             ax.set_ylabel('Y (m)')
             ax.grid(True, alpha=0.3)
 
-        # ── 모니터링용 전체 합성맵 (우하) ──
-        ax = axes[1][1]
+        # ── 모니터링용 전체 합성맵 (마지막 패널) ──
+        ax = axes[global_pos[0]][global_pos[1]]
         if global_map is not None:
             h, w = global_map.shape
             rgb = self._map_to_rgb(global_map)

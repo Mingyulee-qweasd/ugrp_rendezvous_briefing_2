@@ -22,7 +22,7 @@ from ament_index_python.packages import get_package_share_directory
 import os
 
 PKG    = 'multi_explorer'
-NS     = ['tb3_0', 'tb3_1', 'tb3_2']
+NS     = ['tb3_0', 'tb3_1', 'tb3_2', 'tb3_3']
 CONFIG = os.path.join(get_package_share_directory(PKG), 'config')
 MAPS_SRC = '/ros2_ws/src/multi_explorer/maps'   # sim 은 소스 maps 디렉토리 사용(DEFAULT_MAP_YAML 과 동일)
 
@@ -168,7 +168,7 @@ def generate_launch_description():
                 'use_sim_time': True,
                 'robot_id': i,
                 'robot_ns': ns,
-                'num_robots': 3,
+                'num_robots': 4,
                 'kmeans_seed': ParameterValue(LaunchConfiguration('kmeans_seed'), value_type=str),
                 'scenario_config': LaunchConfiguration('scenario_config'),
             }])]))
@@ -185,7 +185,7 @@ def generate_launch_description():
         name='task_manager_node', output='screen',
         parameters=[{
             'use_sim_time': True,
-            'num_robots': 3,
+            'num_robots': 4,
             'scenario_config': LaunchConfiguration('scenario_config'),
             'allocation_mode': LaunchConfiguration('allocation_mode'),
             'run_id': LaunchConfiguration('run_id'),

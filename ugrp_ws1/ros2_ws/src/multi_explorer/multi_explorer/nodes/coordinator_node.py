@@ -11,8 +11,8 @@ import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Twist
 
-NUM_ROBOTS = 3
-ROBOT_NS = ['tb3_0', 'tb3_1', 'tb3_2']
+NUM_ROBOTS = 4
+ROBOT_NS = ['tb3_0', 'tb3_1', 'tb3_2', 'tb3_3']
 INIT_SCAN_SEC = 8.0
 
 

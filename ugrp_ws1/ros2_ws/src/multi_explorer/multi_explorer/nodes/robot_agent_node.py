@@ -70,7 +70,7 @@ TASK_EXEC_BUDGET = 150.0  # EXECUTE_TASK 총 예산 초과 시 task 포기 → E
 ALLOC_WAIT = 45.0         # WAIT_ALLOC: 랑데부 후 /task_allocation 대기 상한 (sim sec). VLM latency(~26s)+여유. 초과 시 EXPLORE
 
 # RViz 시각화 — 로봇별 구분 색 (frontier·rendezvous 마커 공용). robot_id 로 인덱싱.
-ROBOT_COLORS = [(0.9, 0.1, 0.1), (0.1, 0.8, 0.2), (0.2, 0.4, 1.0)]  # tb3_0 빨강 / tb3_1 초록 / tb3_2 파랑
+ROBOT_COLORS = [(0.9, 0.1, 0.1), (0.1, 0.8, 0.2), (0.2, 0.4, 1.0), (0.6, 0.2, 0.8)]  # tb3_0 빨강 / 1 초록 / 2 파랑 / 3 보라
 
 # Spawn pose offset 은 sim/Gazebo 둘 다 single `map` world frame 을 쓰므로 불필요.
 # slam_toolbox 가 publish 하는 `/{ns}/map` 의 origin 은 이미 world 좌표.
@@ -83,7 +83,7 @@ class RobotAgentNode(Node):
 
         self.declare_parameter('robot_id', 0)
         self.declare_parameter('robot_ns', 'tb3_0')
-        self.declare_parameter('num_robots', 3)
+        self.declare_parameter('num_robots', 4)
         # string 으로 선언 — LaunchConfiguration 이 항상 string substitution 이므로
         # int default 로 선언하면 런타임에 타입 충돌 발생
         self.declare_parameter('kmeans_seed', '42')

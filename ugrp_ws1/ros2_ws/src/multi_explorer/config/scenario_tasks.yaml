@@ -43,12 +43,13 @@ vlm:
 
 capabilities: [A, B, C]
 
-robots:                      # 3대. 분배 {ABC, AB, AC}: r0=만능, r1·r2=전문가(하나씩 결여)
+robots:                      # 4대(fleet 3→4, 할당빈도↑). 분배 {ABC, AB, AC, ABC}: r0·r3=만능, r1·r2=전문가
   max_speed: 0.26
   list:
     - {id: 0, capability_set: [A, B, C]}   # 만능(generalist) — 모든 task 가능 → contention 지점
     - {id: 1, capability_set: [A, B]}      # C 없음
     - {id: 2, capability_set: [A, C]}      # B 없음
+    - {id: 3, capability_set: [A, B, C]}   # 4번째 로봇(fleet 3→4, 할당빈도↑) — 만능, coalition·solo 자유 합류
 
 # === heterogeneity 시나리오 (capability·battery·선형·under-staffed 증원) ===
 # 능력 분배: A=전원 보유(coalition task → 3대 가능, 능력이 안 막음) / B=r0·r1 / C=r0·r2.
@@ -61,7 +62,12 @@ tasks:
   - {id: 1, label: task1, position: [ 6.00, -1.00], base_duration: 12, deadline_mission_start: 600, deadline_from_discovery: 220, required_capability: B}  # solo (B→r0/r1)
   - {id: 2, label: task2, position: [ 8.50,  2.00], base_duration: 10, deadline_mission_start: 600, deadline_from_discovery: 220, required_capability: C}  # solo (C→r0/r2)
   - {id: 5, label: task5, position: [ 3.00, -6.00], base_duration: 15, deadline_mission_start: 600, deadline_from_discovery: 220, required_capability: B}  # solo (B→r0/r1)
-  # coalition (먼 코너, 탐사로 발견). base>창 → 단독불가 → 랑데부 할당. required=A(전원→3대 가능).
-  - {id: 3, label: task3, position: [-9.00,  6.00], base_duration: 220, deadline_mission_start: 600, deadline_from_discovery: 200, required_capability: A}  # coalition 좌상
-  - {id: 4, label: task4, position: [-9.00, -5.00], base_duration: 300, deadline_mission_start: 600, deadline_from_discovery: 270, required_capability: A}  # coalition 좌하
-  - {id: 6, label: task6, position: [ 9.00, -6.00], base_duration: 460, deadline_mission_start: 600, deadline_from_discovery: 420, required_capability: A}  # coalition 우하
+  # coalition (코너, 탐사로 발견). base>창 → 단독불가 → 랑데부 할당. required=A(전원→3대 가능).
+  # 코너 당기기(±9→±7): 이동시간↓ + 탐사 도달 빨라 발견 앞당김. 마감창은 'solo 불가 + coalition 가능'
+  # 밴드로 튜닝 — 발견→할당 ~95s 갭 + 코너이동 + base/n 합이 마감 내 들도록(아래 주석 산식).
+  # 4대 체제 튜닝: dfd = base → solo 항상 불가(now+travel+base > disc+base, travel>0 → 무조건 defer 보장).
+  #   2대 coalition(rate2x=base/2 work)은 마감 내 완주(base/2 ≥ 할당갭~95+코너이동~40). 4대라 2대 묶여도
+  #   나머지 2대가 할당·탐사 지속(coalition 중 할당 안 막힘=fleet4 이점). 묶임은 4대가 흡수.
+  - {id: 3, label: task3, position: [-8.00,  5.50], base_duration: 300, deadline_mission_start: 600, deadline_from_discovery: 300, required_capability: A}  # dfd=base→defer 보장 / 2대 완주(150 work). cyl(-6.5,4.5) 회피(1.8m)
+  - {id: 4, label: task4, position: [-7.00, -4.00], base_duration: 300, deadline_mission_start: 600, deadline_from_discovery: 300, required_capability: A}  # dfd=base→defer 보장 / 2대 완주(150 work)
+  - {id: 6, label: task6, position: [ 7.00, -5.00], base_duration: 320, deadline_mission_start: 600, deadline_from_discovery: 320, required_capability: A}  # dfd=base→defer 보장 / 2대 완주(160 work)

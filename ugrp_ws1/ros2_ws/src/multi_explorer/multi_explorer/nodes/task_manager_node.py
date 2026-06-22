@@ -25,14 +25,14 @@ from multi_explorer.core.task_allocator import TaskAllocator
 from multi_explorer.core.conflict_resolver import ConflictResolver
 from multi_explorer.simulation.scenario_loader import ScenarioLoader
 
-ROBOT_NS = ['tb3_0', 'tb3_1', 'tb3_2']
+ROBOT_NS = ['tb3_0', 'tb3_1', 'tb3_2', 'tb3_3']
 DEFAULT_SCENARIO_CONFIG = '/ros2_ws/src/multi_explorer/config/scenario_tasks.yaml'
 
 
 class TaskManagerNode(Node):
     def __init__(self):
         super().__init__('task_manager_node')
-        self.declare_parameter('num_robots', 3)
+        self.declare_parameter('num_robots', 4)
         self.declare_parameter('scenario_config', DEFAULT_SCENARIO_CONFIG)
         self.declare_parameter('allocation_mode', '')   # '' → yaml allocation.mode
         self.declare_parameter('run_id', '')
@@ -252,17 +252,31 @@ class TaskManagerNode(Node):
         self._publish_assignment(assign, robots, now,
                                  use_resolver=not self._coalition_enabled, tasks=tasks)
 
+    @staticmethod
+    def _deliverable_work(robot_pos, robot_ids, tx, ty, dl, now, v):
+        """선형 완료모델 + 도착시간 반영: 마감 dl 까지 robot_ids 가 task(tx,ty)에 쏟을 수 있는
+        총 작업량(work-sec). 각 로봇은 현재 위치서 이동(now+거리/v) 후부터 1 unit/s 기여 →
+        Σ max(0, dl − 도착시각). 코너로 이동 중인 로봇은 도착 전 기여 0 으로 반영(과소트리거 fix).
+        robot_pos 를 인자로 받는 순수 함수(ROS 비의존) → 단위테스트 가능."""
+        total = 0.0
+        for r in robot_ids:
+            pos = robot_pos.get(r)
+            arrive = now if pos is None else now + float(np.hypot(tx - pos[0], ty - pos[1])) / v
+            total += max(0.0, dl - arrive)
+        return total
+
     def _apply_reinforcement(self, assign, robots, now):
         """EXPLORE 로 빠진 자유 로봇을 at-risk in_progress task 로 재배정(동적 증원, Plan B).
-        조건 ⓐ 현 인원으론 마감 미달, ⓑ 이 로봇 추가 시 구제·도착 가능. 가장 급한 것부터 greedy."""
+        조건 ⓐ 현 인원으론 마감 미달, ⓑ 이 로봇 추가 시 구제 가능. 가장 급한 것부터 greedy.
+        at-risk·구제 판정 모두 _deliverable_work 로 도착시간(이동) 반영 — 코너 이동 중 로봇이
+        아직 작업 미시작인 점을 빠뜨려 과소트리거하던 버그 fix."""
         free = [rid for rid, a in assign.items()
                 if not isinstance(a, dict) and rid in robots]
         if not free:
             return
         v = max(1e-3, self.allocator.max_speed)
-        added = {}   # tid -> 이번 라운드 증원 수(다음 free 판단 반영, in_progress 중복 append 회피)
+        added = {}   # tid -> [이번 라운드 증원된 robot_id] (다음 free 판단 반영, 중복 append 회피)
         for rid in free:
-            rx, ry = robots[rid]
             best = None
             for tid, lst in self.in_progress.items():
                 t = self.detected.get(tid)
@@ -274,15 +288,14 @@ class TaskManagerNode(Node):
                 remaining = float(t['base_duration']) - self.task_work.get(tid, 0.0)
                 if remaining <= 0.0:
                     continue
-                n_cur = len(lst) + added.get(tid, 0)
-                if n_cur < 1:
+                cur_ids = [r for (r, _ts) in lst] + added.get(tid, [])
+                if not cur_ids:
                     continue
-                if now + remaining / n_cur <= dl:             # 선형: 현 n_cur 대 = n_cur 배속
-                    continue                                  # ⓐ 여유 있음 → 증원 불필요
                 tx, ty = t['position']
-                travel = float(np.hypot(tx - rx, ty - ry)) / v
-                if now + travel + remaining / (n_cur + 1) > dl:   # 선형: +1 대 = n_cur+1 배속
-                    continue                                  # ⓑ 한 대 더 가도 못 살림
+                if self._deliverable_work(self.robot_pos, cur_ids, tx, ty, dl, now, v) >= remaining:
+                    continue                                  # ⓐ 현 인원(도착시간 반영)으로 마감 내 완료 → 증원 불필요
+                if self._deliverable_work(self.robot_pos, cur_ids + [rid], tx, ty, dl, now, v) < remaining:
+                    continue                                  # ⓑ 이 로봇 더해도(이동시간 포함) 못 살림
                 if best is None or dl < best[0]:              # 가장 급한 task 우선
                     best = (dl, tid, t)
             if best is not None:
@@ -291,10 +304,10 @@ class TaskManagerNode(Node):
                                'position': [float(t['position'][0]), float(t['position'][1])],
                                'duration': float(t['base_duration']),
                                'deadline': self._effective_deadline(t)}
-                added[tid] = added.get(tid, 0) + 1
+                added.setdefault(tid, []).append(rid)
                 self.get_logger().info(
                     f'[REINFORCE] robot {rid} → in_progress task {tid} '
-                    f'(n {len(self.in_progress.get(tid, []))}→{len(self.in_progress.get(tid, [])) + added[tid]}, '
+                    f'(n {len(self.in_progress.get(tid, []))}→{len(self.in_progress.get(tid, [])) + len(added[tid])}, '
                     f'remaining={float(t["base_duration"]) - self.task_work.get(tid, 0.0):.0f})')
 
     def _gather(self, participants):

@@ -19,8 +19,8 @@ from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy
 from multi_explorer.perception.map_merger import MapMerger
 from multi_explorer.core.rendezvous_manager import RendezvousManager
 
-NUM_ROBOTS = 3
-ROBOT_NS = ['tb3_0', 'tb3_1', 'tb3_2']
+NUM_ROBOTS = 4
+ROBOT_NS = ['tb3_0', 'tb3_1', 'tb3_2', 'tb3_3']
 
 
 class MapMergerNode(Node):
