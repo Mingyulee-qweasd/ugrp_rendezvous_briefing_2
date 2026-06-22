@@ -40,6 +40,15 @@ def feasible_alone(now, robot_xy, task_xy, base_duration, deadline, max_speed):
     return now + dist / v + base_duration <= deadline
 
 
+def rz_decide(robot_xy, rv_xy, base_duration, max_speed, eV):
+    """참조 오픈소스 rzDecide(최소판) — 발견 시점 'solo vs 랑데부' 결정 (크기 기반, 마감 미사용).
+    랑데부 이동시간 < (base − eV) 이면 True(랑데부로 미뤄 coalition). 작은 task 면 False(혼자).
+    """
+    v = max_speed if max_speed > 1e-6 else 1e-6
+    travel_rv = math.hypot(robot_xy[0] - rv_xy[0], robot_xy[1] - rv_xy[1]) / v
+    return travel_rv < base_duration - eV
+
+
 class TaskAllocator:
     """발견된 task 와 탐사 옵션을 로봇에 합동 배정."""
 

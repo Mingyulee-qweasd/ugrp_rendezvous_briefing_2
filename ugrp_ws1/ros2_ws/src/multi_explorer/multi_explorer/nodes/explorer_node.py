@@ -29,7 +29,7 @@ from multi_explorer.perception.frontier_detector import FrontierDetector
 from multi_explorer.planning.astar_planner import astar
 from multi_explorer.planning.path_utils import grid_path_to_world
 
-NUM_ROBOTS = 4
+NUM_ROBOTS = 4   # 활성 로봇 수 토글(3↔4) — launch N_ROBOTS 와 일치
 ROBOT_NAMESPACES = ['tb3_0', 'tb3_1', 'tb3_2', 'tb3_3']
 ROBOT_STARTS = [(0.0, 0.0), (0.5, 0.0), (0.25, 0.4)]
 MAP_UPDATE_PERIOD = 3.0

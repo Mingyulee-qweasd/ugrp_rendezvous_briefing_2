@@ -38,7 +38,7 @@ ROBOT_SPEED = 0.26
 LIDAR_RANGE = 4.0
 LIDAR_RAYS = 360
 UPDATE_HZ = 20.0
-NUM_ROBOTS = 4
+NUM_ROBOTS = 4   # 활성 로봇 수 토글(3↔4) — launch N_ROBOTS 와 일치
 ROBOT_NS = ['tb3_0', 'tb3_1', 'tb3_2', 'tb3_3']
 # PGM grid 중심이 world (0, 0) 이 되도록 e7_1.yaml origin 을 (-25,-25) 로 세팅함.
 # robot 시작은 그 중심 근처 free 영역 (PGM grid 500,500 = world 0,0). 모두 COMM_RANGE(3m) 안.

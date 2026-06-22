@@ -282,6 +282,9 @@ class TaskManagerNode(Node):
                 t = self.detected.get(tid)
                 if t is None or tid in self.done:
                     continue
+                req = t.get('required_capability')   # 능력 없는 로봇은 이 task 증원 후보서 제외(allocator capable() 정합)
+                if req is not None and req not in self.robot_caps.get(rid, set()):
+                    continue
                 dl = self._effective_deadline(t)
                 if dl is None or dl < now:
                     continue

@@ -11,7 +11,7 @@ import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Twist
 
-NUM_ROBOTS = 4
+NUM_ROBOTS = 4   # 활성 로봇 수 토글(3↔4) — launch N_ROBOTS 와 일치
 ROBOT_NS = ['tb3_0', 'tb3_1', 'tb3_2', 'tb3_3']
 INIT_SCAN_SEC = 8.0
 

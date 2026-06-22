@@ -17,7 +17,7 @@ DEFAULT_CONFIG_PATH = '/ros2_ws/src/multi_explorer/config/scenario_tasks.yaml'
 _DEFAULTS = {
     'deadline': {'mode': 'mission_start'},
     'cost': {'alpha': 1.5, 'beta': 0.5, 'gamma': 1.0,
-             'miss_penalty': 1000.0, 'eps': 1.0},
+             'miss_penalty': 1000.0, 'eps': 1.0, 'expected_task_length': 60.0},
     'coalition': {'enabled': True, 'r': 0.5, 'min_duration': 0.5, 'reinforcement': False},
     'rendezvous': {'gamma': 0.5},   # 식9 위험계수 γ (cost.gamma=탐사가중 과 별개)
     'detection': {'range': 4.0},

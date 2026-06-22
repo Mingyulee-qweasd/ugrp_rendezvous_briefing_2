@@ -19,7 +19,7 @@ from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy
 from multi_explorer.perception.map_merger import MapMerger
 from multi_explorer.core.rendezvous_manager import RendezvousManager
 
-NUM_ROBOTS = 4
+NUM_ROBOTS = 4   # 활성 로봇 수 토글(3↔4) — launch N_ROBOTS 와 일치
 ROBOT_NS = ['tb3_0', 'tb3_1', 'tb3_2', 'tb3_3']
 
 

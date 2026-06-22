@@ -36,7 +36,7 @@ from action_msgs.msg import GoalStatus
 
 from multi_explorer.core.exploration_planner import ExplorationPlanner
 from multi_explorer.core.rendezvous_manager import RendezvousManager
-from multi_explorer.core.task_allocator import feasible_alone
+from multi_explorer.core.task_allocator import feasible_alone, rz_decide
 from multi_explorer.perception.frontier_detector import FrontierDetector
 from multi_explorer.perception.map_merger import MapMerger
 from multi_explorer.planning.astar_planner import astar
@@ -48,8 +48,8 @@ PLAN_PERIOD = 3.0
 BLACKLIST_TTL = 30.0
 BLACKLIST_RADIUS = 0.6     # 막힌 목표 주변 이 반경(m) 내 frontier 일시 제외 (TTL 만료 후 재시도).
 FMARKER_REFRESH = 2.0      # 이동 중 frontier 마커 재계산·재발행 주기(s) — peer 병합 stale 제거
-RENDEZVOUS_PERIOD = 30.0   # EXPLORE 탐사 지속 시간(초). 경과 시 각 robot 이 자율적으로 RENDEZVOUS 진입. (coalition-heavy: 30. 60실험 결과 역효과 — 랑데부 드물면 맵병합·집결 저하로 coverage·coalition 둘 다 악화 → 잦은 랑데부가 더 좋음)
-TRAVEL_WINDOW = 70.0       # RENDEZVOUS 이동+대기 최대 시간(초). 초과 시 도착한 로봇끼리 정리 후 복귀. (coalition-heavy: 120→70)
+RENDEZVOUS_PERIOD = 40.0   # EXPLORE 탐사 지속 시간(초). 경과 시 각 robot 이 자율적으로 RENDEZVOUS 진입. (rz3 정렬: 참여 균형값)
+TRAVEL_WINDOW = 100.0       # RENDEZVOUS 이동+대기 최대 시간(초). 초과 시 도착한 로봇끼리 정리 후 복귀. (rz3 정렬)
 MERGE_PERIOD = 2.0
 STUCK_DIST = 0.3     # 이동량 기반 stuck 판정 — 이 거리(m) 미만 이동이
 STUCK_TIME = 15.0    # 이 시간(sim sec) 지속되면 stuck (DWB progress_checker 10s 보다 길게 → DWB 자체 복구 먼저). (12 실험: STUCK 2.5배↑·5/5 깨짐 → 15 복귀)
@@ -106,6 +106,11 @@ class RobotAgentNode(Node):
         self._rv_gamma = float(_cfg.get('rendezvous', {}).get('gamma', 0.5))
         self._max_speed = float(_cfg.get('robots', {}).get('max_speed', 0.26))  # 거리→시간 환산(feasibility)
         self._deadline_mode = _cfg.get('deadline', {}).get('mode', 'mission_start')  # 발견시점 단독수행 판단용
+        self._expected_task_len = float(_cfg.get('cost', {}).get('expected_task_length', 60.0))  # 참조 eV(rzDecide)
+        # 이 로봇의 능력 집합(scenario robots.list). 정의 없으면 None=능력모델 미사용(전부 가능) → 하위호환.
+        _rlist = _cfg.get('robots', {}).get('list', [])
+        _my = next((r for r in _rlist if r.get('id') == self.robot_id), None)
+        self.my_caps = set(_my['capability_set']) if (_my and 'capability_set' in _my) else None
 
         # ── 상태 ──
         self.state = 'INIT_SCAN'
@@ -532,12 +537,18 @@ class RobotAgentNode(Node):
         tid = t.get('id')
         if tid is None or 'position' not in t or 'base_duration' not in t:
             return
+        req = t.get('required_capability')   # 필요 능력 없으면 solo 자가수행 불가 → 랑데부로 미뤄
+        if req is not None and self.my_caps is not None and req not in self.my_caps:
+            return                            #   allocator 가 능력 맞는 로봇에 배정(coalition 가능)
         self._update_my_pose()
+        # 참조식 rz_decide(크기 기반): task 가 eV 보다 충분히 크면 랑데부로 미뤄 coalition, 작으면 혼자.
+        # (capability 게이트는 위에서 이미 통과 — 능력 있는 로봇만 여기 옴. 마감 dl 은 결정에 안 씀.)
+        rv = self.next_rv_point
+        if rv is not None and rz_decide((self.my_x, self.my_y), rv,
+                                        float(t['base_duration']), self._max_speed,
+                                        self._expected_task_len):
+            return   # 큰 task → 랑데부로 미룸 → 식12 coalition 배정
         dl = self._effective_deadline(t)
-        if not feasible_alone(self.get_clock().now().nanoseconds / 1e9,
-                              (self.my_x, self.my_y), tuple(t['position']),
-                              float(t['base_duration']), dl, self._max_speed):
-            return   # 혼자 마감 내 불가 → 랑데부로 미룸
         # self-claim → 단독수행 (기존 EXECUTE_TASK→PERFORM→done 경로 재사용)
         self.my_task_id = tid
         self.task_position = (float(t['position'][0]), float(t['position'][1]))
